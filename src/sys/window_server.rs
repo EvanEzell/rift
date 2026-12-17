@@ -28,8 +28,6 @@ use crate::common::collections::{HashMap, HashSet};
 use crate::sys::app::pid_t;
 use crate::sys::axuielement::{AXUIElement, Error as AxError};
 use crate::sys::cg_ok;
-#[cfg(not(test))]
-use crate::sys::geometry::CGRectExt;
 use crate::sys::mach::mach_get_window_sub_level;
 use crate::sys::process::ProcessSerialNumber;
 use crate::sys::screen::{ScreenInfo, SpaceId};
@@ -640,13 +638,70 @@ fn get_string(dict: &CFDictionary<CFString, CFType>, key: &'static CFString) -> 
     Some(dict.get(key)?.downcast::<CFString>().ok()?.to_string())
 }
 
+/// Whether a desktop-role window is the desktop background drawn on `screen_frame`.
+/// Desktop backgrounds sit below normal windows (negative layer).
+#[cfg_attr(test, allow(dead_code))]
+fn is_desktop_background_on(screen_frame: CGRect, layer: i32, frame: CGRect) -> bool {
+    use crate::sys::geometry::CGRectExt as _;
+    layer < 0 && screen_frame.contains(frame.mid())
+}
+
+/// Window layer of Finder's desktop background windows (kCGDesktopIconWindowLevel).
 #[cfg(not(test))]
-pub fn focus_desktop_window(screen: &ScreenInfo) -> bool {
-    let Some(display_uuid) = screen.display_uuid_opt() else {
+const DESKTOP_ICON_LAYER: i64 = -2147483603;
+
+/// Focus the desktop background of `screen`.
+///
+/// macOS's per-display desktop-role lists are unreliable: with a laptop plus one
+/// external display, the laptop's desktop window was listed under the external display,
+/// the laptop listed none, and the external display's own desktop window was in no list.
+/// So: first try the desktop-role windows of every display in `all_screens`, choosing the
+/// one actually drawn on `screen`; failing that, look for Finder's desktop window on
+/// `screen` in the window server's on-screen list.
+#[cfg(not(test))]
+pub fn focus_desktop_window(screen: &ScreenInfo, all_screens: &[ScreenInfo]) -> bool {
+    focus_desktop_window_from_role_lists(screen, all_screens)
+        || focus_desktop_window_from_window_list(screen)
+}
+
+#[cfg(not(test))]
+fn focus_desktop_window_from_window_list(screen: &ScreenInfo) -> bool {
+    let windows = get_windows_raw::<CFDictionary<CFString, CFType>>(
+        CGWindowListOption::OptionOnScreenOnly,
+        kCGNullWindowID,
+    );
+    windows.iter().any(|entry| {
+        if get_num(&entry, unsafe { objc2_core_graphics::kCGWindowLayer })
+            != Some(DESKTOP_ICON_LAYER)
+        {
+            return false;
+        }
+        let Some(id) = get_num(&entry, unsafe { objc2_core_graphics::kCGWindowNumber })
+            .and_then(|id| u32::try_from(id).ok())
+        else {
+            return false;
+        };
+        let wsid = WindowServerId::new(id);
+        let Some(info) = get_window(wsid) else {
+            return false;
+        };
+        is_desktop_background_on(screen.frame, info.layer, info.frame)
+            && make_key_window(info.pid, wsid).is_ok()
+    })
+}
+
+#[cfg(not(test))]
+fn focus_desktop_window_from_role_lists(screen: &ScreenInfo, all_screens: &[ScreenInfo]) -> bool {
+    if screen.display_uuid_opt().is_none() {
         return false;
-    };
-    let uuid = CFString::from_str(display_uuid);
-    let displays = CFArray::from_objects(&[&*uuid]);
+    }
+    let uuids: Vec<CFRetained<CFString>> = all_screens
+        .iter()
+        .filter_map(|s| s.display_uuid_opt())
+        .map(CFString::from_str)
+        .collect();
+    let uuid_refs: Vec<&CFString> = uuids.iter().map(|u| &**u).collect();
+    let displays = CFArray::from_objects(&uuid_refs);
     let Some(windows) = NonNull::new(unsafe {
         SLSManagedDisplaysCopyRoleWindows(*G_CONNECTION, CFRetained::as_ptr(&displays).as_ptr(), 1)
     }) else {
@@ -661,8 +716,7 @@ pub fn focus_desktop_window(screen: &ScreenInfo) -> bool {
         let Some(info) = get_window(wsid) else {
             return false;
         };
-        info.layer < 0
-            && screen.frame.contains(info.frame.mid())
+        is_desktop_background_on(screen.frame, info.layer, info.frame)
             && make_key_window(info.pid, wsid).is_ok()
     })
 }
@@ -674,7 +728,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub fn focus_desktop_window(screen: &ScreenInfo) -> bool {
+pub fn focus_desktop_window(screen: &ScreenInfo, _all_screens: &[ScreenInfo]) -> bool {
     let Some(display_uuid) = screen.display_uuid_opt() else {
         return false;
     };
@@ -1186,7 +1240,22 @@ pub unsafe fn switch_space(direction: crate::layout_engine::Direction) {
 
 #[cfg(test)]
 mod tests {
-    use super::{SLSWindowTags, WindowServerId, key_window_in_z_order};
+    use super::{SLSWindowTags, WindowServerId, is_desktop_background_on, key_window_in_z_order};
+
+    #[test]
+    fn desktop_background_is_chosen_by_where_it_is_drawn() {
+        use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+        // Observed: laptop at x = -1728 left of a 1920-wide external display. macOS
+        // listed the laptop's desktop window (layer -2147483603) under the external
+        // display; only its frame says which display it is on.
+        let laptop = CGRect::new(CGPoint::new(-1728., 34.), CGSize::new(1728., 1083.));
+        let external = CGRect::new(CGPoint::new(0., 31.), CGSize::new(1920., 1049.));
+        let laptop_desktop = CGRect::new(CGPoint::new(-1728., 0.), CGSize::new(1728., 1117.));
+        assert!(is_desktop_background_on(laptop, -2147483603, laptop_desktop));
+        assert!(!is_desktop_background_on(external, -2147483603, laptop_desktop));
+        // Normal windows (layer 0) are never treated as the desktop.
+        assert!(!is_desktop_background_on(laptop, 0, laptop_desktop));
+    }
 
     #[test]
     fn native_transient_tags_match_observed_appkit_windows() {
