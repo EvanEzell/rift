@@ -134,6 +134,11 @@ impl Reactor {
             )
         };
 
+        if let Some(space) = response.focus_empty_space {
+            self.focus_empty_display(changes, space);
+            return true;
+        }
+
         if is_virtual_workspace_command && !response.changed && response.workspace_space.is_none() {
             if is_workspace_switch {
                 self.workspace_switch_manager.mark_workspace_switch_inactive();
@@ -414,6 +419,26 @@ impl Reactor {
         self.cancel_focus();
         self.reconcile_layout_event(changes, LayoutEvent::WindowFocused(space, window));
         self.stage_focus(changes, window);
+    }
+
+    /// Activate a display whose active workspace has no windows: route workspace
+    /// commands there, focus its desktop, and move the cursor to its center.
+    pub(in crate::actor::reactor) fn focus_empty_display(
+        &mut self,
+        changes: &mut Changes,
+        space: SpaceId,
+    ) {
+        if !self.is_space_active(space) {
+            return;
+        }
+        let Some(center) = self.space_state.screen_by_space(space).map(|screen| screen.frame.mid())
+        else {
+            return;
+        };
+        self.activate_display_context(changes, space);
+        self.cancel_focus();
+        changes.desktop_focus = Some(space);
+        changes.mouse_warp = Some(center);
     }
 
     pub(in crate::actor::reactor) fn focus_display(

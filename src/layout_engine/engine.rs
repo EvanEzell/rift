@@ -164,6 +164,10 @@ pub struct EventResponse {
     /// Space edited by a command whose target may differ from the command display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout_space: Option<SpaceId>,
+    /// Directional focus reached a display whose active workspace has no windows:
+    /// activate that display (desktop focus and cursor) instead of keeping focus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_empty_space: Option<SpaceId>,
 }
 
 #[must_use]
@@ -1206,6 +1210,15 @@ impl LayoutEngine {
             {
                 self.workspaces[ws].layout_system.focus(layout, Focus::Select(window));
                 return commit(self, window_store, target, window, raise);
+            }
+            // The neighboring display is empty. Go there rather than falling back to
+            // re-focusing the current window (which would only warp the cursor back to
+            // its center under mouse_follows_focus).
+            if self.active_floating_windows_in_workspace(window_store, destination).is_empty() {
+                return EventResponse {
+                    focus_empty_space: Some(destination),
+                    ..Default::default()
+                };
             }
         }
 

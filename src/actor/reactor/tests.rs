@@ -1425,6 +1425,37 @@ fn focus_display_command(selector: DisplaySelector) -> Event {
 }
 
 #[test]
+fn move_focus_toward_empty_display_activates_it_without_refocusing_current_window() {
+    let _guard = DesktopFocusTestGuard::new(true);
+    let (mut reactor, left, right) = display_focus_context();
+    reactor.add_test_app(1);
+    reactor.handle_event(Event::ApplicationGloballyActivated(1));
+    let window = WindowId::new(1, 1);
+    let frame = CGRect::new(CGPoint::new(100., 100.), CGSize::new(400., 300.));
+    reactor.add_test_window(window, WindowServerId::new(101), Some(left), frame);
+    let workspace = reactor.test_workspace(left, 0);
+    assert!(reactor.assign_test_window_to_workspace(left, window, workspace));
+    reactor.handle_test_layout_event(LayoutEvent::WindowAdded(left, window));
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(left, window));
+    let (input_tx, mut input_rx) = actor::channel();
+    reactor.channels.input_tx = Some(input_tx);
+
+    reactor.handle_test_layout_command(LayoutCommand::MoveFocus(Direction::Right));
+
+    assert_eq!(reactor.raw_command_space(), Some(right));
+    assert_eq!(reactor.space_state.menu_bar_space, Some(right));
+    let warps: Vec<CGPoint> = std::iter::from_fn(|| input_rx.try_recv().ok())
+        .filter_map(|(_, req)| match req {
+            input::Request::Warp(point, _) => Some(point),
+            _ => None,
+        })
+        .collect();
+    // The cursor goes to the empty display's center, never back to the current window.
+    assert_eq!(warps, vec![CGPoint::new(1500., 500.)]);
+    assert_eq!(reactor.layout_manager.layout_engine.focused_window(), None);
+}
+
+#[test]
 fn focus_display_empty_target_routes_workspace_commands_and_return_direction() {
     let (mut reactor, left, right) = display_focus_context();
     let left_workspace = reactor.test_workspace(left, 0);
@@ -10281,12 +10312,18 @@ fn directional_focus_arranges_the_fullscreen_source_display() {
 
     let before = reactor.layout_calculations.len();
     reactor.handle_test_layout_command(LayoutCommand::MoveFocus(Direction::Right));
+    // The right display is empty: focus moves to it without touching the fullscreen source.
+    assert_eq!(reactor.raw_command_space(), Some(right));
     assert_eq!(reactor.layout_calculations.len(), before);
     assert!(
         laid_out_frame(&mut reactor, left, left_screen, source)
             .unwrap()
             .same_as(left_screen)
     );
+    reactor.handle_event(Event::Command(Command::Reactor(ReactorCommand::FocusDisplay(
+        DisplaySelector::Direction(Direction::Left),
+    ))));
+    assert_eq!(reactor.raw_command_space(), Some(left));
 
     let target = WindowId::new(1, 2);
     let workspace = reactor.test_workspace(right, 0);
