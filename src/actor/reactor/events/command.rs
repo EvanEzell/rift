@@ -183,6 +183,16 @@ impl Reactor {
         let focus_space = response
             .focus_window
             .and_then(|window| self.assigned_space_for_window_id(window));
+        // Focus moved to a window on another display: make that display the command
+        // context now, so the next directional move starts from it rather than from the
+        // display we just left (which may be an empty one).
+        if is_focus_command
+            && let Some(space) = focus_space
+            && Some(space) != command_space
+            && self.is_space_active(space)
+        {
+            self.activate_display_context(changes, space);
+        }
         if is_focus_command {
             if let Some(space) = response.layout_space {
                 changes.arrange(Some(space), Presentation::Animated).layout_changed = true;
@@ -437,6 +447,10 @@ impl Reactor {
         };
         self.activate_display_context(changes, space);
         self.cancel_focus();
+        // Leave the previous window now, even if macOS declines the desktop focus below:
+        // moving back to it must count as a focus change, so it is activated and the
+        // cursor is centered on it again.
+        self.layout_manager.layout_engine.commit_workspace_focus(&mut self.windows, space, None);
         changes.desktop_focus = Some(space);
         changes.mouse_warp = Some(center);
     }

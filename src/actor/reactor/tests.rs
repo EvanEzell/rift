@@ -15605,3 +15605,30 @@ fn is_resizable_percentage_size_ffm_and_dialog_guard_behave_together() {
     assert!(!reactor.blocks_mouse_focus());
     assert_eq!(last_ffm(&mut input_rx), Some(true));
 }
+
+#[test]
+fn move_focus_round_trip_through_empty_display_even_when_desktop_focus_fails() {
+    // macOS may decline focusing the empty display's desktop. Leaving the window must
+    // still clear Rift's focus, and coming back must make its display the command context.
+    let _guard = DesktopFocusTestGuard::new(false);
+    let (mut reactor, left, right) = display_focus_context();
+    reactor.add_test_app(1);
+    reactor.handle_event(Event::ApplicationGloballyActivated(1));
+    let window = WindowId::new(1, 1);
+    let frame = CGRect::new(CGPoint::new(100., 100.), CGSize::new(400., 300.));
+    reactor.add_test_window(window, WindowServerId::new(101), Some(left), frame);
+    let workspace = reactor.test_workspace(left, 0);
+    assert!(reactor.assign_test_window_to_workspace(left, window, workspace));
+    reactor.handle_test_layout_event(LayoutEvent::WindowAdded(left, window));
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(left, window));
+
+    for _ in 0..2 {
+        reactor.handle_test_layout_command(LayoutCommand::MoveFocus(Direction::Right));
+        assert_eq!(reactor.raw_command_space(), Some(right));
+        assert_eq!(reactor.layout_manager.layout_engine.focused_window(), None);
+
+        reactor.handle_test_layout_command(LayoutCommand::MoveFocus(Direction::Left));
+        assert_eq!(reactor.raw_command_space(), Some(left));
+        assert_eq!(reactor.layout_manager.layout_engine.focused_window(), Some(window));
+    }
+}

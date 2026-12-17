@@ -5602,6 +5602,7 @@ impl Reactor {
             return false;
         };
         if !window_server::focus_desktop_window(screen) {
+            warn!(?space, "Could not focus the desktop of an empty display");
             return false;
         }
         self.focus_input();
