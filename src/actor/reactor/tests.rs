@@ -1748,6 +1748,64 @@ fn active_display_changed_refreshes_menu_bar_for_empty_display() {
 }
 
 #[test]
+fn pointer_crossing_focuses_empty_desktop_once_without_warping() {
+    let _guard = DesktopFocusTestGuard::new(true);
+    for display_changed_first in [false, true] {
+        let (mut reactor, left, right) = display_focus_context();
+        reactor.config.settings.focus_follows_mouse = true;
+        reactor.config.settings.mouse_follows_focus = true;
+        reactor.add_test_app(1);
+        reactor.handle_event(Event::ApplicationGloballyActivated(1));
+        let window = WindowId::new(1, 1);
+        let wsid = WindowServerId::new(101);
+        let frame = CGRect::new(CGPoint::new(100., 100.), CGSize::new(400., 300.));
+        reactor.add_test_window(window, wsid, Some(left), frame);
+        let workspace = reactor.test_workspace(left, 0);
+        assert!(reactor.assign_test_window_to_workspace(left, window, workspace));
+        reactor.handle_test_layout_event(LayoutEvent::WindowAdded(left, window));
+        reactor.handle_event(Event::WindowServerFocusChanged(window, left, None));
+        assert_eq!(reactor.layout_manager.layout_engine.focused_window(), Some(window));
+        let (tx, mut input) = actor::channel();
+        reactor.channels.input_tx = Some(tx);
+        window_server::TEST_DESKTOP_FOCUS_DISPLAYS.with(|calls| calls.borrow_mut().clear());
+        if display_changed_first {
+            reactor.handle_event(Event::ActiveDisplayChanged {
+                menu_bar_space: Some(right),
+                command_space: Some(right),
+            });
+        }
+        reactor.handle_event(Event::MenuOpened(1));
+        reactor.handle_loop_event(Event::MouseMovedToEmptyDisplay(CGPoint::new(1010., 200.)));
+        window_server::TEST_DESKTOP_FOCUS_DISPLAYS.with(|calls| assert!(calls.borrow().is_empty()));
+        reactor.handle_event(Event::MenuClosed(1));
+        for x in [1020., 1030., 1100.] {
+            reactor.handle_loop_event(Event::MouseMovedToEmptyDisplay(CGPoint::new(x, 200.)));
+        }
+        // A gap between windows on the other screen is not an empty workspace.
+        reactor.handle_loop_event(Event::MouseMovedToEmptyDisplay(CGPoint::new(10., 10.)));
+        window_server::TEST_DESKTOP_FOCUS_DISPLAYS.with(|calls| {
+            assert_eq!(calls.borrow().as_slice(), ["test-display-1"]);
+        });
+        assert_eq!(reactor.raw_command_space(), Some(right));
+        assert_eq!(reactor.layout_manager.layout_engine.focused_window(), None);
+
+        // Returning to the window must also work if Finder has not yet reported
+        // its activation. Neither crossing should move the hardware pointer.
+        let (raise_tx, mut raises) = actor::channel();
+        reactor.focus_plans = Some(raise_tx);
+        reactor.handle_loop_event(Event::MouseMoved(wsid));
+        assert_eq!(reactor.raw_command_space(), Some(left));
+        assert_eq!(reactor.layout_manager.layout_engine.focused_window(), Some(window));
+        let plan = next_raise(&mut raises);
+        assert!(plan.pointer);
+        assert_eq!(plan.focus_window, Some((window, None)));
+        assert!(!std::iter::from_fn(|| input.try_recv().ok()).any(|(_, req)| matches!(
+            req, input::Request::Warp(..) | input::Request::WarpRelative { .. }
+        )));
+    }
+}
+
+#[test]
 fn pointer_over_empty_display_activates_context_and_returning_resyncs_menu_bar_display() {
     let (mut reactor, left, right) = display_focus_context();
     reactor.add_test_app(1);

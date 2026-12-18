@@ -1096,9 +1096,7 @@ impl Reactor {
                                     && reactor
                                         .screen_for_point(point)
                                         .and_then(|screen| screen.space)
-                                        .is_some_and(|space| {
-                                            reactor.space_state.command_space != Some(space)
-                                        })
+                                        .is_some_and(|space| reactor.pointer_entered_display(space))
                                     && reactor
                                         .windows
                                         .get_window_server_info(window)
@@ -2346,10 +2344,17 @@ impl Reactor {
                 if is_main && self.layout_manager.layout_engine.focused_window() == Some(window) {
                     return Ok(());
                 }
+                // Returning from a desktop can beat Finder's activation event.
+                // Do not let a stale native main window suppress the return focus.
+                let returning_from_desktop = self.layout_manager.layout_engine.focused_window().is_none()
+                    && active_space != self.raw_command_space();
                 if let Some(space) = active_space {
+                    if returning_from_desktop {
+                        self.activate_display_context(changes, space);
+                    }
                     self.reconcile_layout_event(changes, LayoutEvent::WindowFocused(space, window));
                 }
-                if !is_main {
+                if !is_main || returning_from_desktop {
                     self.stage_focus(changes, window);
                     if let Some(plan) = &mut changes.focus {
                         plan.pointer = true;
@@ -6332,6 +6337,18 @@ impl Reactor {
         self.maybe_send_menu_update();
     }
 
+    // macOS can announce a new active display before the pointer event reaches
+    // us. In that case the old display's selected window still needs to let go.
+    fn pointer_entered_display(&self, space: SpaceId) -> bool {
+        self.raw_command_space() != Some(space)
+            || self
+                .layout_manager
+                .layout_engine
+                .focused_window()
+                .and_then(|window| self.assigned_space_for_window_id(window))
+                .is_some_and(|owner| owner != space)
+    }
+
     fn activate_empty_display_at_point(&mut self, point: CGPoint) -> bool {
         if self.blocks_mouse_focus()
             || self.is_in_drag()
@@ -6344,8 +6361,8 @@ impl Reactor {
         let Some(space) = self.screen_for_point(point).and_then(|screen| screen.space) else {
             return false;
         };
-        if !self.is_space_active(space)
-            || self.space_state.command_space == Some(space)
+        if !self.pointer_entered_display(space)
+            || !self.is_space_active(space)
             || !self
                 .layout_manager
                 .layout_engine
@@ -6356,7 +6373,15 @@ impl Reactor {
             return false;
         }
         self.mouse_inventory_hit = None;
-        self.activate_display_context_now(space)
+        let changed = self.activate_display_context_now(space);
+        // The pointer fast path skips finish(). Focus the desktop here without
+        // warping the pointer as a keyboard display jump would. As for a keyboard
+        // jump, clear selection even if no native desktop window is available;
+        // subsequent motion on this same desktop must not retry on every sample.
+        if !self.focus_desktop_if_active_workspace_empty(space) {
+            self.layout_manager.layout_engine.commit_workspace_focus(&mut self.windows, space, None);
+        }
+        changed
     }
 
     fn follow_focused_window_to_its_display(
