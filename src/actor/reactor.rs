@@ -415,9 +415,6 @@ pub struct Reactor {
     stale_cleanup_state: StaleCleanupState,
     refocus_state: RefocusState,
     suppress_auto_workspace_switch_until_input: bool,
-    // An external move can be re-parked before the next complete native inventory.
-    // Match both the original workspace and the observed destination, not just the id.
-    hidden_moves: HashMap<WindowId, (crate::model::VirtualWorkspaceId, SpaceId)>,
     pending_space_change: Option<ForwardedSpaceState>,
     transient_focus: transient_focus::TransientFocusGuard,
     active_spaces: HashSet<SpaceId>,
@@ -542,7 +539,6 @@ impl Reactor {
             stale_cleanup_state: StaleCleanupState::Enabled,
             refocus_state: RefocusState::None,
             suppress_auto_workspace_switch_until_input: false,
-            hidden_moves: HashMap::default(),
             pending_space_change: None,
             spaces_tx: None,
             topology_guard: Default::default(),
@@ -822,13 +818,9 @@ impl Reactor {
             && self.layout_manager.parking_occluders.is_parked(
                 screen, home, wid, window.frame_monotonic,
             )
+            && !self.windows.matches_external_move(wid, target)
         {
-            let moved = self.hidden_moves.get(&wid).is_some_and(|&(workspace, destination)| {
-                destination == target && self.windows.workspace_for_window(wid) == Some(workspace)
-            });
-            if !moved {
-                return Some(home);
-            }
+            return Some(home);
         }
         Some(target)
     }
@@ -1977,13 +1969,12 @@ impl Reactor {
                     && let Some(screen) = self.space_state.screen_by_space(home)
                     && !self.layout_manager.parking_occluders.is_parked(screen, home, wid, new_frame)
                 {
-                    self.hidden_moves.remove(&wid);
-                    if let Some(target) = self.screen_for_point(new_frame.mid()).and_then(|s| s.space)
-                        && target != home
-                        && self.is_space_active(target)
-                        && let Some(workspace) = self.windows.workspace_for_window(wid)
-                    {
-                        self.hidden_moves.insert(wid, (workspace, target));
+                    let target = self
+                        .screen_for_point(new_frame.mid())
+                        .and_then(|screen| screen.space)
+                        .filter(|&space| space != home && self.is_space_active(space));
+                    self.windows.observe_external_move(wid, target);
+                    if target.is_some() {
                         self.request_space_snapshot();
                     }
                 }
@@ -3635,7 +3626,7 @@ impl Reactor {
         );
         self.space_state.fullscreen_spaces = fullscreen_spaces;
         self.space_state.active_spaces = active_spaces;
-        if command_space_only_update && self.hidden_moves.is_empty() {
+        if command_space_only_update && !self.windows.has_pending_external_moves() {
             self.space_state.menu_bar_space = menu_bar_space;
             if self.focus.pending().is_none() {
                 self.space_state.command_space = command_space;
@@ -3687,7 +3678,7 @@ impl Reactor {
             // The previous layout's parking edges are not evidence about the new
             // displays. The forced layout pass rebuilds all parking records below.
             self.layout_manager.parking_occluders.clear();
-            self.hidden_moves.clear();
+            self.windows.clear_pending_external_moves();
         }
         if invalidates_pending_targets {
             self.clear_pending_hidden_window_targets();
@@ -3837,7 +3828,7 @@ impl Reactor {
         // Consume move evidence only on a fresh, complete inventory, not when
         // replaying a cached one (e.g. after leaving Mission Control).
         if membership_complete {
-            self.hidden_moves.clear();
+            self.windows.clear_pending_external_moves();
         }
         self.handle_active_space_change(changes, &previously_active);
         self.try_apply_pending_space_change(changes);
