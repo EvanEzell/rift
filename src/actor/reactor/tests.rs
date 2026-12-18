@@ -2959,6 +2959,81 @@ fn crossing_native_spaces_reconciles_membership_with_one_arrange_pass() {
 }
 
 #[test]
+fn parked_membership_requires_a_matching_external_move() {
+    check_parked_membership(false);
+    check_parked_membership(true);
+}
+
+fn check_parked_membership(add_third: bool) {
+    // A taller laptop to the left of a shorter display: a parked window can sit
+    // below the neighbor even though Rift has not transferred it.
+    let (mut apps, mut reactor) = test_context_with_workspace_count(2);
+    let home = SpaceId::new(1);
+    let other = SpaceId::new(2);
+    let third = SpaceId::new(3);
+    let laptop = CGRect::new(CGPoint::new(-1728., 34.), CGSize::new(1728., 1083.));
+    let monitor = CGRect::new(CGPoint::new(0., 31.), CGSize::new(1920., 1049.));
+    let mut frames = vec![laptop, monitor];
+    let mut spaces = vec![Some(home), Some(other)];
+    if add_third {
+        frames.push(CGRect::new(CGPoint::new(1920., 31.), monitor.size));
+        spaces.push(Some(third));
+    }
+    reactor.handle_event(space_state_event(frames, spaces));
+    let wid = WindowId::new(1, 1);
+    let mut info = make_windows(1);
+    info[0].frame = CGRect::new(CGPoint::new(-1500., 100.), CGSize::new(800., 600.));
+    apps.make_app_and_settle(&mut reactor, 1, info);
+    let wsid = reactor.test_window_server_id(wid);
+    let original = reactor.windows.workspace_for_window(wid).unwrap();
+    assert_eq!(reactor.assigned_space_for_window_id(wid), Some(home));
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+    assert!(reactor.window_in_non_active_workspace(home, wid));
+    let write = reactor.window_tx_store.get(&wsid).unwrap();
+    let parked = write.target().unwrap();
+    let clamped = CGRect::new(CGPoint::new(parked.origin.x, parked.origin.y - 41.), parked.size);
+    reactor.handle_event(Event::WindowFrameChanged(
+        wid, clamped, Some(write.txid), Requested(true), Some(MouseState::Up),
+    ));
+    let report = |reactor: &mut Reactor, space: SpaceId| {
+        let mut snapshot = forwarded_space_state(reactor.space_state.screens.clone());
+        snapshot.membership_complete = true;
+        snapshot.active_window_spaces.insert(wsid, space);
+        window_server::set_window_spaces_override(wsid, Some(vec![space.get()]));
+        reactor.handle_event(Event::SpaceStateChanged(snapshot));
+        window_server::set_window_spaces_override(wsid, None);
+    };
+    report(&mut reactor, other);
+    assert_eq!(reactor.windows.workspace_for_window(wid), Some(original));
+    assert_eq!(reactor.windows.window_server_space(wsid), Some(home));
+
+    // An external move may be re-parked before membership is reported. The
+    // destination must match and the evidence must not survive a contrary report.
+    let moved = CGRect::new(CGPoint::new(100., 100.), CGSize::new(800., 600.));
+    let move_elsewhere = |reactor: &mut Reactor| {
+        reactor.handle_event(Event::WindowFrameChanged(
+            wid, moved, None, Requested(false), Some(MouseState::Up),
+        ));
+        reactor.arrange_test(true, Some(home));
+        assert_ne!(reactor.windows.window(wid).unwrap().frame_monotonic, moved);
+    };
+    move_elsewhere(&mut reactor);
+    report(&mut reactor, if add_third { third } else { home });
+    assert_eq!(reactor.windows.workspace_for_window(wid), Some(original));
+    report(&mut reactor, other);
+    assert_eq!(reactor.windows.workspace_for_window(wid), Some(original));
+
+    // The next inventory is identical, but now the move corroborates it.
+    move_elsewhere(&mut reactor);
+    report(&mut reactor, other);
+    assert_eq!(reactor.assigned_space_for_window_id(wid), Some(other));
+    assert_eq!(
+        reactor.windows.workspace_for_window(wid),
+        reactor.layout_manager.layout_engine.workspaces().active_workspace(other)
+    );
+}
+
+#[test]
 fn unmanageable_window_crossing_spaces_is_not_reinserted_into_layout() {
     let mut reactor = test_reactor();
     let screen1 = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 800.));
@@ -12157,6 +12232,57 @@ fn shared_display_departure_restores_only_the_recorded_native_context() {
         reactor.layout_manager.layout_engine.workspaces().active_workspace(b),
         Some(id)
     );
+}
+
+#[test]
+fn shared_workspace_switch_does_not_undo_a_confirmed_cross_display_move() {
+    // Workspaces 1–3 on the laptop, 4–10 on the external display.
+    let mut settings = shared_settings();
+    settings.default_workspace_count = 10;
+    settings.workspace_rules = (0..10)
+        .map(|i| crate::common::config::WorkspaceLayoutRule {
+            workspace: WorkspaceSelector::Index(i),
+            layout: None,
+            display: Some(vec![format!("test-display-{}", usize::from(i >= 3))]),
+        })
+        .collect();
+    let (mut apps, mut reactor, laptop, external) = two_displays(settings);
+    let window = WindowId::new(1, 1);
+    let wsid = reactor.test_window_server_id(window);
+    let catalog: Vec<_> = reactor.layout_manager.layout_engine.workspaces().catalog().collect();
+    let report = |reactor: &mut Reactor, space: SpaceId| {
+        let mut snapshot = forwarded_space_state(reactor.space_state.screens.clone());
+        snapshot.membership_complete = true;
+        snapshot.active_window_spaces.insert(wsid, space);
+        window_server::set_window_spaces_override(wsid, Some(vec![space.get()]));
+        reactor.handle_event(Event::SpaceStateChanged(snapshot));
+        window_server::set_window_spaces_override(wsid, None);
+    };
+    // Put the window on 4, then move it to 1 with follow enabled. Both transfers
+    // have completed before macOS attributes the parked window to the old display.
+    for (index, space) in [(3, external), (0, laptop)] {
+        reactor.handle_test_layout_command(LayoutCommand::MoveWindowToWorkspace {
+            workspace: WorkspaceSelector::Index(index),
+            follow: true,
+            window_id: Some(1),
+        });
+        report(&mut reactor, space);
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(reactor.windows.workspace_for_window(window), Some(catalog[index]));
+        assert!(reactor.windows.record(window).unwrap().pending_transfer().is_none());
+    }
+    for index in [3, 1] {
+        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(index));
+        apps.simulate_until_quiet(&mut reactor);
+    }
+    assert!(reactor.window_in_non_active_workspace(laptop, window));
+    report(&mut reactor, external);
+    apps.simulate_until_quiet(&mut reactor);
+    assert_eq!(reactor.windows.workspace_for_window(window), Some(catalog[0]));
+    assert_eq!(reactor.assigned_space_for_window_id(window), Some(laptop));
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+    apps.simulate_until_quiet(&mut reactor);
+    assert!(shared_left().contains(apps.windows[&window].frame.mid()));
 }
 
 #[test]

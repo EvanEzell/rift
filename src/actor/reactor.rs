@@ -415,6 +415,9 @@ pub struct Reactor {
     stale_cleanup_state: StaleCleanupState,
     refocus_state: RefocusState,
     suppress_auto_workspace_switch_until_input: bool,
+    // An external move can be re-parked before the next complete native inventory.
+    // Match both the original workspace and the observed destination, not just the id.
+    hidden_moves: HashMap<WindowId, (crate::model::VirtualWorkspaceId, SpaceId)>,
     pending_space_change: Option<ForwardedSpaceState>,
     transient_focus: transient_focus::TransientFocusGuard,
     active_spaces: HashSet<SpaceId>,
@@ -539,6 +542,7 @@ impl Reactor {
             stale_cleanup_state: StaleCleanupState::Enabled,
             refocus_state: RefocusState::None,
             suppress_auto_workspace_switch_until_input: false,
+            hidden_moves: HashMap::default(),
             pending_space_change: None,
             spaces_tx: None,
             topology_guard: Default::default(),
@@ -792,6 +796,43 @@ impl Reactor {
         membership
     }
 
+    fn space_for_snapshot_entry(
+        &self,
+        wsid: WindowServerId,
+        observed: Option<SpaceId>,
+        invalidated_spaces: &[SpaceId],
+    ) -> Option<SpaceId> {
+        let Some(wid) = self.windows.tracked_window_id(wsid) else {
+            return self.resolve_native_space(wsid, observed);
+        };
+        if self.windows.record(wid).is_some_and(|r| r.pending_transfer().is_some()) {
+            return observed;
+        }
+        let target = self.resolve_native_space(wsid, observed)?;
+        // A parking write can put a window below a neighboring display. Only
+        // override conflicting reports for windows Rift actually parked.
+        if let Some(home) = self.assigned_space_for_window_id(wid)
+            && home != target
+            && self.is_space_active(home)
+            && self.is_space_active(target)
+            && !invalidated_spaces.contains(&home)
+            && self.window_in_non_active_workspace(home, wid)
+            && let Some(screen) = self.space_state.screen_by_space(home)
+            && let Some(window) = self.windows.window(wid)
+            && self.layout_manager.parking_occluders.is_parked(
+                screen, home, wid, window.frame_monotonic,
+            )
+        {
+            let moved = self.hidden_moves.get(&wid).is_some_and(|&(workspace, destination)| {
+                destination == target && self.windows.workspace_for_window(wid) == Some(workspace)
+            });
+            if !moved {
+                return Some(home);
+            }
+        }
+        Some(target)
+    }
+
     fn reconcile_authoritative_active_window_snapshot(
         &mut self,
         changes: &mut Changes,
@@ -820,20 +861,7 @@ impl Reactor {
         let native: Vec<_> = active_windows
             .iter()
             .map(|&(wsid, observed)| {
-                let pending = self
-                    .windows
-                    .tracked_window_id(wsid)
-                    .and_then(|wid| self.windows.record(wid))
-                    .and_then(|record| record.pending_transfer())
-                    .is_some();
-                (
-                    wsid,
-                    if pending {
-                        observed
-                    } else {
-                        self.resolve_native_space(wsid, observed)
-                    },
-                )
+                (wsid, self.space_for_snapshot_entry(wsid, observed, invalidated_spaces))
             })
             .collect();
         let missing = self.windows.reconcile_native_snapshot(
@@ -1938,6 +1966,27 @@ impl Reactor {
                     );
                 }
                 let dragging = self.is_dragging_window(wid);
+                // The transaction classifier has filtered our own writes and edge
+                // corrections. Use the incoming frame, not geometry_space_for_window:
+                // the latter deliberately returns the owner for hidden windows.
+                if !dragging
+                    && let Some(home) = assigned_space
+                    && self.windows.can_place_window(wid)
+                    && self.windows.record(wid).is_some_and(|r| r.pending_transfer().is_none())
+                    && self.window_in_non_active_workspace(home, wid)
+                    && let Some(screen) = self.space_state.screen_by_space(home)
+                    && !self.layout_manager.parking_occluders.is_parked(screen, home, wid, new_frame)
+                {
+                    self.hidden_moves.remove(&wid);
+                    if let Some(target) = self.screen_for_point(new_frame.mid()).and_then(|s| s.space)
+                        && target != home
+                        && self.is_space_active(target)
+                        && let Some(workspace) = self.windows.workspace_for_window(wid)
+                    {
+                        self.hidden_moves.insert(wid, (workspace, target));
+                        self.request_space_snapshot();
+                    }
+                }
                 let (old_space, new_space) =
                     if !dragging && assigned_space.is_some() && new_space != assigned_space {
                         self.request_space_snapshot();
@@ -3586,7 +3635,7 @@ impl Reactor {
         );
         self.space_state.fullscreen_spaces = fullscreen_spaces;
         self.space_state.active_spaces = active_spaces;
-        if command_space_only_update {
+        if command_space_only_update && self.hidden_moves.is_empty() {
             self.space_state.menu_bar_space = menu_bar_space;
             if self.focus.pending().is_none() {
                 self.space_state.command_space = command_space;
@@ -3634,6 +3683,12 @@ impl Reactor {
                 .screens
                 .iter()
                 .map(|s| (&s.display_uuid, s.frame)));
+        if force_frames {
+            // The previous layout's parking edges are not evidence about the new
+            // displays. The forced layout pass rebuilds all parking records below.
+            self.layout_manager.parking_occluders.clear();
+            self.hidden_moves.clear();
+        }
         if invalidates_pending_targets {
             self.clear_pending_hidden_window_targets();
         }
@@ -3779,6 +3834,11 @@ impl Reactor {
             !membership_complete,
             &invalidated_spaces,
         );
+        // Consume move evidence only on a fresh, complete inventory, not when
+        // replaying a cached one (e.g. after leaving Mission Control).
+        if membership_complete {
+            self.hidden_moves.clear();
+        }
         self.handle_active_space_change(changes, &previously_active);
         self.try_apply_pending_space_change(changes);
         self.last_screen_frames.extend(
