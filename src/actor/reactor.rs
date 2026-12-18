@@ -4430,8 +4430,27 @@ impl Reactor {
         let focused_window = self
             .focused_window_for_discovery(pid, &window_spaces)
             .filter(|(_, wid)| !has_admitted_windows || new_window_ids.contains(wid));
+        // An inventory can register a new window before AXWindowCreated, in which
+        // case the app actor suppresses the duplicate creation notification. Only
+        // consider one new visible window of an already managed foreground app;
+        // never redirect startup inventories or a batch of restored windows.
+        // Native focus can arrive before the app activation notification.
+        let pointer_candidate = match new_window_ids.as_slice() {
+            [wid]
+                if known_visible.contains(wid)
+                    && (self.main_window_tracker.is_globally_frontmost(pid)
+                        || self.main_window_tracker.window_server_focus() == Some(*wid))
+                    && self.windows.window_ids_for_pid(pid).any(|id| {
+                        id != *wid && self.windows.workspace_for_window(id).is_some()
+                    }) =>
+            {
+                Some(*wid)
+            }
+            _ => None,
+        };
         self.reconcile_discovered_windows(changes, window_discovery::WindowDiscovery {
             pid,
+            pointer_candidate,
             known_visible: &known_visible,
             resumed: &resumed,
             app_info: &app_info,
@@ -6193,24 +6212,37 @@ impl Reactor {
         &mut self,
         changes: &mut Changes,
         window: WindowId,
-        space: SpaceId,
+        effects: crate::model::AppRuleEffects,
+        only_if_empty: bool,
     ) {
-        let engine = &self.layout_manager.layout_engine;
-        if engine.workspaces().settings.mode != crate::common::config::WorkspaceMode::Global {
+        let workspaces = self.layout_manager.layout_engine.workspaces();
+        if workspaces.settings.mode != crate::common::config::WorkspaceMode::Global
+            || effects.source_workspace.is_some()
+            || effects.names_workspace
+            || self.is_dragging_window(window)
+            || !self.windows.window(window).is_some_and(|state| state.info.is_standard)
+        {
             return;
         }
-        let Some(target_screen) = window_server::current_cursor_location()
+        let Some(source) = self.assigned_space_for_window_id(window) else {
+            return;
+        };
+        let Some(target) = window_server::current_cursor_location()
             .ok()
-            .and_then(|point| self.screen_for_point(point))
-            .filter(|screen| screen.space.is_some_and(|s| s != space && self.is_space_active(s)))
-            .cloned()
+            .and_then(|point| self.screen_for_point(point)?.space)
+            .filter(|&space| space != source && self.is_space_active(space))
         else {
             return;
         };
-        if !self.windows.window(window).is_some_and(|state| state.info.is_standard) {
+        // A refresh is weaker evidence than a creation event. Only use it to
+        // fill the empty workspace the user is currently pointing at.
+        if only_if_empty
+            && (self.workspace_command_space() != Some(target)
+                || !workspaces.windows_in_active_workspace(&self.windows, target).is_empty())
+        {
             return;
         }
-        self.move_window_to_display(changes, window, space, target_screen.space.unwrap());
+        self.move_window_to_display(changes, window, source, target);
     }
 
     /// A user-initiated transfer may add a workspace to an exposed empty display.

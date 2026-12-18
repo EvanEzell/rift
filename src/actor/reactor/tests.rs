@@ -8840,6 +8840,7 @@ fn ax_destroyed_window_stops_consuming_space_until_positive_ax_return() {
     reactor.commit_test(|reactor, changes| {
         reactor.reconcile_discovered_windows(changes, window_discovery::WindowDiscovery {
             pid: window.pid,
+            pointer_candidate: None,
             known_visible: &[],
             resumed: &HashSet::default(),
             app_info: &None,
@@ -13502,6 +13503,83 @@ fn commands_follow_a_window_move_node_carried_to_another_display() {
     reactor.handle_test_layout_command(LayoutCommand::MoveNode(Direction::Left));
     apps.simulate_until_quiet(&mut reactor);
     assert_eq!(reactor.assigned_space_for_window_id(window), Some(a));
+}
+
+#[test]
+fn new_window_of_running_app_follows_pointer_to_empty_display_even_if_discovered_first() {
+    let _guard = DesktopFocusTestGuard::new(true);
+    for (inventory_first, early_focus) in [(false, false), (true, false), (true, true)] {
+        let mut settings = shared_settings();
+        settings.auto_assign_windows = false;
+        let (_apps, mut reactor, source, target) = two_displays(settings);
+        let original = WindowId::new(1, 1);
+        let incoming = WindowId::new(1, 2);
+        let wsid = WindowServerId::new(10_002);
+        let destination =
+            reactor.layout_manager.layout_engine.workspaces().active_workspace(target);
+        assert!(destination.is_some());
+        reactor.handle_test_layout_command(LayoutCommand::MoveFocus(Direction::Right));
+        assert_eq!(reactor.raw_command_space(), Some(target));
+        let info = make_window_info(shared_left(), Some(wsid), "New Window", None);
+        window_server::set_cursor_location_override(Some(shared_right().mid()));
+        window_server::set_window_spaces_override(wsid, Some(vec![source.get()]));
+        reactor.mark_test_window_visible_in_space(wsid, source);
+        if early_focus {
+            reactor.handle_event(Event::ApplicationGloballyDeactivated(1));
+            reactor.handle_event(Event::WindowServerFocusChanged(incoming, source, None));
+        }
+        if inventory_first {
+            reactor.discover_test_windows(
+                1,
+                vec![(incoming, info.clone())],
+                vec![original, incoming],
+            );
+        }
+        let discovered = reactor.windows.workspace_for_window(incoming);
+        reactor.handle_event(Event::WindowCreated(incoming, info, None, None));
+        window_server::set_window_spaces_override(wsid, None);
+        window_server::set_cursor_location_override(None);
+        if inventory_first {
+            assert_eq!(discovered, destination, "the creation event may never arrive");
+        }
+        assert_eq!(reactor.assigned_space_for_window_id(original), Some(source));
+        assert_eq!(
+            reactor.windows.workspace_for_window(incoming),
+            destination,
+            "inventory_first={inventory_first}"
+        );
+    }
+}
+
+#[test]
+fn discovery_preserves_background_windows_and_explicit_workspace_rules() {
+    let _guard = DesktopFocusTestGuard::new(true);
+    for pinned in [false, true] {
+        let mut settings = shared_settings();
+        if pinned {
+            settings.app_rules = vec![crate::common::config::AppWorkspaceRule {
+                app_id: Some("com.testapp1".into()),
+                workspace: Some(WorkspaceSelector::Index(0)),
+                ..Default::default()
+            }];
+        }
+        let (_apps, mut reactor, source, target) = two_displays(settings);
+        reactor.handle_test_layout_command(LayoutCommand::MoveFocus(Direction::Right));
+        assert_eq!(reactor.raw_command_space(), Some(target));
+        if !pinned {
+            reactor.handle_event(Event::ApplicationGloballyDeactivated(1));
+        }
+        let window = WindowId::new(1, 2);
+        let wsid = WindowServerId::new(10_002);
+        let info = make_window_info(shared_left(), Some(wsid), "New Window", None);
+        window_server::set_cursor_location_override(Some(shared_right().mid()));
+        window_server::set_window_spaces_override(wsid, Some(vec![source.get()]));
+        reactor.mark_test_window_visible_in_space(wsid, source);
+        reactor.discover_test_windows(1, vec![(window, info)], vec![WindowId::new(1, 1), window]);
+        window_server::set_window_spaces_override(wsid, None);
+        window_server::set_cursor_location_override(None);
+        assert_eq!(reactor.assigned_space_for_window_id(window), Some(source), "pinned={pinned}");
+    }
 }
 
 #[test]
