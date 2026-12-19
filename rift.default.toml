@@ -80,6 +80,12 @@ run_on_start = []
 # - If false, your config changes will only apply when restarting rift.
 hot_reload = true
 
+# Automatic snapshots are independent of the manually saved layout.ron.
+[settings.recovery]
+enabled = false
+autosave_delay_ms = 500
+restore_on_startup = true
+
 [settings.layout]
 # Layout Types:
 #   - "traditional" (i3/sway-like containers)

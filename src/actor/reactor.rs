@@ -15,6 +15,7 @@ mod managers;
 mod native_tabs;
 mod parking_occluders;
 mod query;
+mod recovery;
 mod replay;
 pub mod transaction_manager;
 mod transient_focus;
@@ -419,6 +420,7 @@ pub struct Reactor {
     transient_focus: transient_focus::TransientFocusGuard,
     active_spaces: HashSet<SpaceId>,
     startup_ready: Option<oneshot::Sender<()>>,
+    recovery: recovery::Recovery,
     pub animation_tx: Option<AnimationSender>,
     viewport_gesture: Option<gesture::ViewportSession>,
     presentations: HashMap<SpaceId, animation::ViewportHandle>,
@@ -545,6 +547,7 @@ impl Reactor {
             transient_focus: Default::default(),
             active_spaces: HashSet::default(),
             startup_ready: None,
+            recovery: recovery::Recovery::default(),
             animation_tx: None,
             viewport_gesture: None,
             presentations: HashMap::default(),
@@ -1041,7 +1044,10 @@ impl Reactor {
         let mut timer = crate::sys::timer::Timer::manual();
         let mut armed_deadline = None;
         loop {
-            let deadline = reactor.borrow().focus.deadline();
+            let deadline = {
+                let reactor = reactor.borrow();
+                reactor.focus.deadline().into_iter().chain(reactor.recovery.deadline).min()
+            };
             if deadline != armed_deadline {
                 timer.set_next_fire(
                     deadline
@@ -1053,7 +1059,10 @@ impl Reactor {
                 biased;
                 _ = &mut timer, if deadline.is_some() => {
                     armed_deadline = None;
-                    reactor.borrow_mut().expire_focus(Instant::now());
+                    let now = Instant::now();
+                    let mut reactor = reactor.borrow_mut();
+                    reactor.expire_focus(now);
+                    reactor.autosave_if_due(now);
                     continue;
                 }
                 event = events.recv() => event,
@@ -2990,6 +2999,13 @@ impl Reactor {
         }
         let arrange = !blocked && changes.has_layouts();
         let layout_changed = arrange && self.commit_layouts(&mut changes);
+        if error.is_none()
+            && (layout_modes_may_have_changed || changes.has_publications()
+                || changes.selection_changed.is_some() || focused_window.is_some()
+                || changes.focus.is_some() || changes.desktop_focus.is_some())
+        {
+            self.schedule_recovery(Instant::now());
+        }
         if arrange && dragging {
             self.refresh_active_drag_scene();
         }
@@ -6350,6 +6366,7 @@ impl Reactor {
 
     // Pointer fast paths skip the normal dispatch and publication pass.
     fn publish_pointer_display_change(&mut self, previous: Option<SpaceId>) {
+        self.schedule_recovery(Instant::now());
         if let Some(space) = self.default_query_space().filter(|&s| Some(s) != previous) {
             self.publish_space_changes(space, SpaceChange {
                 workspace_changed: true,

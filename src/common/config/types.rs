@@ -23,6 +23,7 @@ pub(super) const DEPRECATED_MAP: &[(&str, &str)] = &[
 
 pub fn data_dir() -> PathBuf { dirs::home_dir().unwrap().join(".rift") }
 pub fn restore_file() -> PathBuf { data_dir().join("layout.ron") }
+pub fn recovery_file() -> PathBuf { data_dir().join("recovery.ron") }
 pub fn config_file() -> PathBuf {
     dirs::home_dir().unwrap().join(".config").join("rift").join("config.toml")
 }
@@ -708,10 +709,27 @@ pub type BindingModeSpecs = Vec<(String, Vec<(String, WmCommand)>)>;
 unsafe impl Send for Config {}
 unsafe impl Sync for Config {}
 
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
+#[serde(default, deny_unknown_fields)]
+pub struct RecoverySettings {
+    pub enabled: bool,
+    pub autosave_delay_ms: u64,
+    pub restore_on_startup: bool,
+}
+
+impl Default for RecoverySettings {
+    fn default() -> Self {
+        Self { enabled: false, autosave_delay_ms: 500, restore_on_startup: true }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, ConfigSchema)]
 #[serde(deny_unknown_fields)]
 #[setting(group = "general")]
 pub struct Settings {
+    #[serde(default)]
+    #[setting(ignore)]
+    pub recovery: RecoverySettings,
     #[serde(default)]
     /// Animate windows when their layout changes.
     #[setting(
@@ -1870,6 +1888,9 @@ impl Settings {
     pub fn validate(&self) -> Vec<String> {
         let mut issues = Vec::new();
 
+        if !(100..=60_000).contains(&self.recovery.autosave_delay_ms) {
+            issues.push("recovery.autosave_delay_ms must be between 100 and 60000".into());
+        }
         if !valid_presentation_duration(self.animation_duration) {
             issues.push(format!(
                 "animation_duration must be finite, non-negative and representable, got {}",

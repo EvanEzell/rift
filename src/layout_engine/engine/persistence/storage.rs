@@ -90,18 +90,43 @@ impl LayoutEngine {
         window_store: &WindowStore,
         active_space: Option<SpaceId>,
     ) -> std::io::Result<()> {
-        // Until the topology is known, a live window can sit in a different workspace from its own
-        // pending slot, so this state has no one coherent snapshot.
+        let serialized = self.capture_layout(window_store, active_space)?;
+        Self::write_layout(&path, &serialized, false)
+    }
+
+    /// Capture only on the reactor thread; validation and disk I/O can run elsewhere.
+    pub(crate) fn capture_layout(
+        &self,
+        window_store: &WindowStore,
+        active_space: Option<SpaceId>,
+    ) -> std::io::Result<String> {
         if self.persistence.awaiting_topology && !self.persistence.pending.is_empty() {
-            return Err(std::io::Error::other(
-                "saved layout is still waiting for displays",
-            ));
+            return Err(std::io::Error::other("saved layout is still waiting for displays"));
         }
-        let serialized = self.snapshot_string(window_store, active_space);
-        PersistedLayout::parse(&serialized).map_err(|error| {
+        Ok(self.snapshot_string(window_store, active_space))
+    }
+
+    pub(crate) fn write_layout(
+        path: &Path,
+        serialized: &str,
+        keep_previous: bool,
+    ) -> std::io::Result<()> {
+        PersistedLayout::parse(serialized).map_err(|error| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
         })?;
-        write_atomically(&path, &serialized)
+        if keep_previous {
+            match fs::read_to_string(path) {
+                Ok(previous) if previous == serialized => return Ok(()),
+                Ok(previous) if PersistedLayout::parse(&previous).is_ok() => {
+                    write_atomically(&path.with_extension("previous.ron"), &previous)?;
+                }
+                Err(error) if !matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData) => {
+                    return Err(error);
+                }
+                _ => {}
+            }
+        }
+        write_atomically(path, serialized)
     }
 
     pub fn serialize_to_string(&self, window_store: &WindowStore) -> String {
