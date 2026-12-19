@@ -1456,6 +1456,61 @@ fn move_focus_toward_empty_display_activates_it_without_refocusing_current_windo
 }
 
 #[test]
+fn directional_focus_wraps_across_displays_only_when_enabled() {
+    let _guard = DesktopFocusTestGuard::new(true);
+    for vertical in [false, true] {
+        let mut reactor = test_reactor_with_workspace_count(3);
+        let [first, middle, last] = [1, 2, 3].map(SpaceId::new);
+        let frames = [-1000., 0., 1000.].map(|offset| {
+            let origin = if vertical {
+                CGPoint::new(0., offset)
+            } else {
+                CGPoint::new(offset, 0.)
+            };
+            CGRect::new(origin, CGSize::new(1000., 1000.))
+        });
+        reactor.handle_event(space_state_event(frames.to_vec(), vec![
+            Some(first), Some(middle), Some(last),
+        ]));
+        let (backward, forward, perpendicular) = if vertical {
+            (Direction::Up, Direction::Down, Direction::Right)
+        } else {
+            (Direction::Left, Direction::Right, Direction::Down)
+        };
+        reactor.add_test_app(1);
+        let window = WindowId::new(1, 1);
+        reactor.add_test_window(window, WindowServerId::new(101), Some(first), frames[0]);
+        reactor.assign_test_window_to_active_workspace(first, window);
+        reactor.handle_test_layout_event(LayoutEvent::WindowAdded(first, window));
+        reactor.handle_test_layout_event(LayoutEvent::WindowFocused(first, window));
+
+        reactor.handle_test_layout_command(LayoutCommand::MoveFocus(backward));
+        assert_eq!(reactor.raw_command_space(), Some(first));
+        let mut config = reactor.config.clone();
+        config.settings.layout.wrap_focus_across_displays = true;
+        reactor.handle_event(Event::ConfigUpdated(Box::new(config)));
+        reactor.handle_test_layout_command(LayoutCommand::MoveNode(backward));
+        assert_eq!(reactor.assigned_space_for_window_id(window), Some(first));
+        reactor.handle_test_layout_command(LayoutCommand::MoveFocus(perpendicular));
+        assert_eq!(reactor.raw_command_space(), Some(first));
+
+        let (tx, mut input) = actor::channel();
+        reactor.channels.input_tx = Some(tx);
+        reactor.handle_test_layout_command(LayoutCommand::MoveFocus(backward));
+        assert_eq!(reactor.raw_command_space(), Some(last));
+        assert_eq!(reactor.layout_manager.layout_engine.focused_window(), None);
+        assert!(std::iter::from_fn(|| input.try_recv().ok()).any(|(_, request)| matches!(
+            request, input::Request::Warp(point, _) if point == frames[2].mid()
+        )));
+        reactor.handle_test_layout_command(LayoutCommand::MoveFocus(forward));
+        assert_eq!(reactor.raw_command_space(), Some(first));
+        assert_eq!(reactor.layout_manager.layout_engine.focused_window(), Some(window));
+        reactor.handle_test_layout_command(LayoutCommand::MoveFocus(forward));
+        assert_eq!(reactor.raw_command_space(), Some(middle), "prefer a direct neighbor");
+    }
+}
+
+#[test]
 fn focus_display_empty_target_routes_workspace_commands_and_return_direction() {
     let (mut reactor, left, right) = display_focus_context();
     let left_workspace = reactor.test_workspace(left, 0);

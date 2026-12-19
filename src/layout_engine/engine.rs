@@ -1169,21 +1169,24 @@ impl LayoutEngine {
                 );
             }
             let tiled = visible(self, window_store, current);
-            return match tiled.first().copied() {
-                Some(window) => commit(self, window_store, current, window, tiled),
-                None => EventResponse::default(),
-            };
-        }
-
-        let system = &mut self.workspaces[ws_id].layout_system;
-        let focus = system.focus(layout, Focus::Direction(direction));
-        if let Some(window) = self.filter_active_workspace_window(window_store, space, focus.window)
-        {
-            let raise = self.filter_active_workspace_windows(window_store, space, focus.raise);
-            return commit(self, window_store, current, window, raise);
-        }
-        if let Some(window) = previous {
-            self.workspaces[ws_id].layout_system.focus(layout, Focus::Select(window));
+            if let Some(window) = tiled.first().copied() {
+                return commit(self, window_store, current, window, tiled);
+            }
+            if !self.layout_settings.wrap_focus_across_displays {
+                return EventResponse::default();
+            }
+        } else {
+            let system = &mut self.workspaces[ws_id].layout_system;
+            let focus = system.focus(layout, Focus::Direction(direction));
+            if let Some(window) =
+                self.filter_active_workspace_window(window_store, space, focus.window)
+            {
+                let raise = self.filter_active_workspace_windows(window_store, space, focus.raise);
+                return commit(self, window_store, current, window, raise);
+            }
+            if let Some(window) = previous {
+                self.workspaces[ws_id].layout_system.focus(layout, Focus::Select(window));
+            }
         }
         if matches!(direction, Direction::Left | Direction::Right)
             && matches!(
@@ -1194,9 +1197,13 @@ impl LayoutEngine {
             return EventResponse::default();
         }
 
-        if let Some(destination) =
-            self.next_space_for_direction(space, direction, visible_spaces, visible_space_frames)
-        {
+        if let Some(destination) = self.next_space_for_direction(
+            space,
+            direction,
+            visible_spaces,
+            visible_space_frames,
+            self.layout_settings.wrap_focus_across_displays,
+        ) {
             let Some((ws, layout)) = self.workspaces.active_layout_for_space(destination) else {
                 return EventResponse::default();
             };
@@ -1204,17 +1211,21 @@ impl LayoutEngine {
             let raise = visible(self, window_store, target);
             let directional =
                 self.workspaces[ws].layout_system.window_in_direction(layout, direction);
-            if let Some(window) = self
+            let window = self
                 .filter_active_workspace_window(window_store, destination, directional)
-                .or_else(|| raise.first().copied())
-            {
+                .or_else(|| raise.first().copied());
+            if let Some(window) = window {
                 self.workspaces[ws].layout_system.focus(layout, Focus::Select(window));
                 return commit(self, window_store, target, window, raise);
             }
-            // The neighboring display is empty. Go there rather than falling back to
-            // re-focusing the current window (which would only warp the cursor back to
-            // its center under mouse_follows_focus).
-            if self.active_floating_windows_in_workspace(window_store, destination).is_empty() {
+            let floating = self.active_floating_windows_in_workspace(window_store, destination);
+            if self.layout_settings.wrap_focus_across_displays
+                && let Some(window) = floating.first().copied()
+            {
+                return commit(self, window_store, target, window, floating);
+            }
+            // Activate the desktop instead of re-focusing the current window.
+            if floating.is_empty() {
                 return EventResponse {
                     focus_empty_space: Some(destination),
                     ..Default::default()
@@ -1222,6 +1233,9 @@ impl LayoutEngine {
             }
         }
 
+        if is_floating {
+            return EventResponse::default();
+        }
         let fallback = self
             .active_floating_windows_in_workspace(window_store, space)
             .first()
@@ -1240,9 +1254,11 @@ impl LayoutEngine {
         direction: Direction,
         visible_spaces: &[SpaceId],
         space_frames: &HashMap<SpaceId, CGRect>,
+        wrap_around: bool,
     ) -> Option<SpaceId> {
         let current = *space_frames.get(&current_space)?;
         let mut best: Option<(f64, f64, SpaceId)> = None;
+        let mut wrapped: Option<(f64, f64, SpaceId)> = None;
         for &space in visible_spaces {
             if space == current_space {
                 continue;
@@ -1250,9 +1266,12 @@ impl LayoutEngine {
             let Some(candidate) = space_frames.get(&space) else {
                 continue;
             };
-            let (primary_gap, orth_gap) = match direction {
-                Direction::Left => (
-                    current.min().x - candidate.max().x,
+            let (from_min, from_max, to_min, to_max, orth_gap) = match direction {
+                Direction::Left | Direction::Right => (
+                    current.min().x,
+                    current.max().x,
+                    candidate.min().x,
+                    candidate.max().x,
                     interval_gap(
                         current.min().y,
                         current.max().y,
@@ -1260,26 +1279,11 @@ impl LayoutEngine {
                         candidate.max().y,
                     ),
                 ),
-                Direction::Right => (
-                    candidate.min().x - current.max().x,
-                    interval_gap(
-                        current.min().y,
-                        current.max().y,
-                        candidate.min().y,
-                        candidate.max().y,
-                    ),
-                ),
-                Direction::Up => (
-                    current.min().y - candidate.max().y,
-                    interval_gap(
-                        current.min().x,
-                        current.max().x,
-                        candidate.min().x,
-                        candidate.max().x,
-                    ),
-                ),
-                Direction::Down => (
-                    candidate.min().y - current.max().y,
+                Direction::Up | Direction::Down => (
+                    current.min().y,
+                    current.max().y,
+                    candidate.min().y,
+                    candidate.max().y,
                     interval_gap(
                         current.min().x,
                         current.max().x,
@@ -1288,17 +1292,26 @@ impl LayoutEngine {
                     ),
                 ),
             };
-            if primary_gap < 0.0 {
-                continue;
-            }
-            // Prefer aligned displays, then the nearest edge in the requested direction.
-            if best.as_ref().is_none_or(|&(orth, primary, _)| {
-                orth_gap < orth || (orth_gap == orth && primary_gap < primary)
-            }) {
-                best = Some((orth_gap, primary_gap, space));
+            // Orient the primary axis so increasing coordinates always mean forward.
+            let (from_near, from_far, to_near, to_far) = match direction {
+                Direction::Left | Direction::Up => (-from_max, -from_min, -to_max, -to_min),
+                Direction::Right | Direction::Down => (from_min, from_max, to_min, to_max),
+            };
+            let primary_gap = to_near - from_far;
+            if primary_gap >= 0.0 {
+                // Prefer aligned displays, then the nearest edge in the requested direction.
+                if best.is_none_or(|(orth, primary, _)| (orth_gap, primary_gap) < (orth, primary)) {
+                    best = Some((orth_gap, primary_gap, space));
+                }
+            } else if wrap_around && to_far <= from_near {
+                // Use the opposite edge of the arrangement, breaking ties by alignment.
+                // Side-by-side displays are not vertical wrap targets (and vice versa).
+                if wrapped.is_none_or(|(edge, orth, _)| (to_near, orth_gap) < (edge, orth)) {
+                    wrapped = Some((to_near, orth_gap, space));
+                }
             }
         }
-        best.map(|(_, _, space)| space)
+        best.or(wrapped).map(|(_, _, space)| space)
     }
 
     // Explicit placement edits revoke recovery even when logical membership is unchanged.
@@ -2710,6 +2723,7 @@ impl LayoutEngine {
                         direction,
                         visible_spaces,
                         visible_space_frames,
+                        false,
                     )
                     .and_then(|space| {
                         let (workspace, layout) = self.workspaces.active_layout_for_space(space)?;

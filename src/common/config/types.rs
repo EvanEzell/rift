@@ -1503,6 +1503,10 @@ pub struct LayoutSettings {
     #[serde(default)]
     #[setting(ignore)]
     pub exit_fullscreen_on_move_focus: bool,
+    /// Wrap directional focus to the opposite display edge when there is no neighbor.
+    #[serde(default)]
+    #[setting(label = "Wrap directional focus across displays")]
+    pub wrap_focus_across_displays: bool,
     /// Traditional layout configuration
     #[serde(default)]
     #[setting(ignore)]

@@ -103,6 +103,9 @@ window_insertion_point = "next_to_selection"
 # Exit fullscreen when directional focus moves to another window.
 exit_fullscreen_on_move_focus = false
 
+# At the edge of the display arrangement, wrap directional focus to the opposite side.
+wrap_focus_across_displays = false
+
 # these settings only apply when layout mode == "traditional"
 [settings.layout.traditional]
 # Use Sway-style node normalization when adding windows. This gives a new node the
