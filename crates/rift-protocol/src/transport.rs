@@ -36,6 +36,8 @@ impl std::ops::BitOr for WindowClaimFlags {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RiftRequest {
+    /// Flush automatic recovery before launchd tears the daemon down.
+    PrepareForShutdown { restart: bool },
     GetWorkspaces {
         space_id: Option<u64>,
     },

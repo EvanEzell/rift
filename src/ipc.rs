@@ -294,6 +294,10 @@ impl IpcRequestHandler {
 
 fn encode_reactor_response(reactor: &mut reactor::Reactor, request: RiftRequest) -> Vec<u8> {
     match request {
+        RiftRequest::PrepareForShutdown { restart } => match reactor.prepare_shutdown(restart) {
+            Ok(()) => encode_success(()),
+            Err(error) => encode_error(&format!("Cannot checkpoint Rift: {error}")),
+        },
         RiftRequest::GetWorkspaces { space_id } => {
             let workspaces =
                 reactor.query_workspaces(space_id.map(crate::sys::screen::SpaceId::new));

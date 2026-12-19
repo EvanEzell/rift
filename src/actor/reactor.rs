@@ -2477,6 +2477,9 @@ impl Reactor {
                     println!("Could not save master file; Rift is still running: {error}");
                     return Ok(());
                 }
+                if let Err(error) = self.prepare_shutdown(false) {
+                    warn!(%error, "Keeping the previous recovery snapshot on quit");
+                }
                 self.layout_manager.parking_occluders.clear();
                 std::process::exit(0);
             }

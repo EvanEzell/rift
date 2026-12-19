@@ -139,6 +139,17 @@ impl Reactor {
         }
     }
 
+    pub(crate) fn prepare_shutdown(&mut self, restart: bool) -> io::Result<()> {
+        if self.config.settings.recovery.enabled && !self.one_space {
+            self.save_recovery(true)?;
+            self.recovery.deadline = None;
+            if restart && self.config.settings.recovery.restore_on_startup {
+                crate::sys::window_recovery::mark_restart()?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn save_recovery(&mut self, flush: bool) -> io::Result<()> {
         if !self.config.settings.recovery.enabled || self.one_space {
             return Ok(());
@@ -160,6 +171,20 @@ mod tests {
     use crate::actor::reactor::testing::*;
     use crate::sys::screen::SpaceId;
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+
+    #[test]
+    fn recovery_config_is_opt_in_and_rejects_unsafe_timer_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        for (delay, valid) in [(0, false), (500, true), (60_001, false)] {
+            std::fs::write(&config, format!(
+                "[settings.recovery]\nenabled = true\nautosave_delay_ms = {delay}\n[keys]\n"
+            )).unwrap();
+            let cfg = crate::common::config::Config::read(&config).unwrap();
+            assert!(cfg.settings.recovery.enabled && cfg.settings.recovery.restore_on_startup);
+            assert_eq!(cfg.validate().is_empty(), valid);
+        }
+    }
 
     #[test]
     fn debounce_waits_for_stable_inventory_and_flush_orders_snapshots() {
@@ -184,9 +209,13 @@ mod tests {
         assert!(!path.exists());
         reactor.autosave_if_due(now + Duration::from_millis(801));
         assert!(reactor.recovery.deadline.is_none());
-        reactor.save_recovery(true).unwrap();
+        reactor.prepare_shutdown(false).unwrap();
         LayoutEngine::validate_file(path.clone()).unwrap();
         let good = std::fs::read_to_string(&path).unwrap();
+        reactor.space_state.membership_complete = false;
+        assert!(reactor.prepare_shutdown(true).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), good);
+        reactor.space_state.membership_complete = true;
         assert!(reactor.recovery.submit("incomplete".into(), true).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), good);
         let second = format!("{good}\n");

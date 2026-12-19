@@ -1,6 +1,9 @@
 //! Recover parked windows after the daemon exits, including crashes and SIGKILL.
-use std::io::{self, Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
 use objc2::MainThreadMarker;
@@ -34,7 +37,58 @@ pub fn start() -> io::Result<Child> {
     Ok(child)
 }
 
-pub fn run(_pid: i32) -> io::Result<()> {
+// A replacement must claim ownership before acknowledging readiness. A helper
+// already recovering windows holds the same lock through its entire AX pass,
+// so even a slow startup cannot race the old process's window moves.
+fn ownership_file(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .mode(0o600).custom_flags(nix::libc::O_NOFOLLOW).open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn claim(path: &Path, pid: i32) -> io::Result<()> {
+    let mut owner = ownership_file(path)?;
+    owner.set_len(0)?;
+    write!(owner, "{pid}")
+}
+
+fn restart_for(path: &Path, pid: i32) -> io::Result<()> {
+    let mut owner = ownership_file(path)?;
+    let mut current = String::new();
+    owner.read_to_string(&mut current)?;
+    if current.trim_end_matches(":restart") != pid.to_string() {
+        return Err(io::Error::other("recovery helper does not own this session"));
+    }
+    owner.rewind()?;
+    write!(owner, "{pid}:restart")
+}
+
+pub(crate) fn mark_restart() -> io::Result<()> {
+    restart_for(&crate::common::config::data_dir().join("recovery.lock"), std::process::id() as i32)
+}
+
+fn recovery_guard(path: &Path, pid: i32, grace: std::time::Duration) -> io::Result<Option<File>> {
+    let mut owner = ownership_file(path)?;
+    let mut current = String::new();
+    owner.read_to_string(&mut current)?;
+    if current == format!("{pid}:restart") {
+        drop(owner);
+        // Only the exiting helper waits. Normal quits recover immediately and
+        // the new daemon need not wait for the grace period to elapse.
+        std::thread::sleep(grace);
+        owner = ownership_file(path)?;
+        current.clear();
+        owner.read_to_string(&mut current)?;
+    }
+    Ok((current == pid.to_string() || current == format!("{pid}:restart")).then_some(owner))
+}
+
+pub fn run(pid: i32) -> io::Result<()> {
+    let dir = crate::common::config::data_dir();
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("recovery.lock");
+    claim(&path, pid)?;
     // A newline flushes stdout. Keep Rust's default ignored SIGPIPE in this
     // child: a daemon killed during setup can close the pipe before this write.
     let _ = io::stdout().write_all(b"\n");
@@ -47,7 +101,9 @@ pub fn run(_pid: i32) -> io::Result<()> {
         eprintln!("window recovery timed out after 60 seconds");
         std::process::exit(1);
     });
-    objc2::rc::autoreleasepool(|_| recover(MainThreadMarker::new().unwrap()));
+    if let Some(_guard) = recovery_guard(&path, pid, std::time::Duration::from_secs(5))? {
+        objc2::rc::autoreleasepool(|_| recover(MainThreadMarker::new().unwrap()));
+    }
     Ok(())
 }
 
@@ -130,6 +186,23 @@ mod tests {
 
     fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
         CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
+    }
+
+    #[test]
+    fn restart_handoff_skips_old_helper_but_failed_launch_recovers() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("recovery.lock");
+        let check = |pid| recovery_guard(&path, pid, std::time::Duration::ZERO).unwrap();
+        claim(&path, 101).unwrap();
+        restart_for(&path, 101).unwrap();
+        let guard = check(101).expect("no successor: recover on timeout");
+        let contender = File::open(&path).unwrap();
+        assert!(contender.try_lock().is_err(), "recovery excludes a new layout pass");
+        drop(guard);
+        claim(&path, 102).unwrap();
+        assert!(check(101).is_none(), "old helper must not unpark after takeover");
+        assert!(restart_for(&path, 101).is_err(), "reject stale restart");
+        assert!(check(102).is_some(), "ordinary quit still unparks");
     }
 
     #[test]

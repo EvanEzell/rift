@@ -20,8 +20,12 @@ pub enum ServiceCommands {
     Uninstall,
     /// Start (or bootstrap) the service
     Start,
-    /// Stop (or bootout/kill) the service
-    Stop,
+    /// Stop the service, normally returning parked windows to the desktop.
+    Stop {
+        /// Allow an upgrade to hand parked windows to the replacement process.
+        #[arg(long)]
+        for_restart: bool,
+    },
     /// Restart the service (kickstart -k)
     Restart,
 }
@@ -37,7 +41,7 @@ pub fn handle_service_command(cmd: &ServiceCommands) -> Result<&'static str, Str
         ServiceCommands::Start => service_start()
             .map(|_| "Service started.")
             .map_err(|e| format!("Failed to start service: {}", e)),
-        ServiceCommands::Stop => service_stop()
+        ServiceCommands::Stop { for_restart } => stop_for_restart(*for_restart)
             .map(|_| "Service stopped.")
             .map_err(|e| format!("Failed to stop service: {}", e)),
         ServiceCommands::Restart => service_restart()
@@ -333,9 +337,15 @@ fn start_or_restart(restart: bool) -> io::Result<()> {
     let target = format!("{domain}/{RIFT_PLIST}");
     let path_str = path.to_str().ok_or_else(|| io::Error::other("non-UTF8 LaunchAgent path"))?;
     let mut loaded = service_is_loaded(&target)?;
-    if (!path.is_file() || env::var_os("USER").is_some() && env::var_os("PATH").is_some())
-        && let Some(desired) = pending_plist_update(&path)?
-    {
+    let update = if !path.is_file() || env::var_os("USER").is_some() && env::var_os("PATH").is_some() {
+        pending_plist_update(&path)?
+    } else {
+        None
+    };
+    if loaded && (restart || update.is_some()) {
+        checkpoint(true)?;
+    }
+    if let Some(desired) = update {
         // Keep the old plist if removal fails so a retry still detects the update.
         if loaded {
             bootout(&target)?;
@@ -354,7 +364,21 @@ fn start_or_restart(restart: bool) -> io::Result<()> {
     }
 }
 
-pub fn service_stop() -> io::Result<()> {
+fn checkpoint(restart: bool) -> io::Result<()> {
+    use crate::ipc::{RiftMachClient, RiftMachClientError, RiftRequest};
+
+    let client = RiftMachClient::connect().map_err(io::Error::other)?;
+    match client.send_request(&RiftRequest::PrepareForShutdown { restart }) {
+        // A loaded job may be stopped or waiting for Accessibility permission.
+        Err(RiftMachClientError::ServiceUnavailable) => Ok(()),
+        Err(error) => Err(io::Error::other(error)),
+        Ok(response) => response.into_result().map(|_| ()).map_err(|e| io::Error::other(e.to_string())),
+    }
+}
+
+pub fn service_stop() -> io::Result<()> { stop_for_restart(false) }
+
+fn stop_for_restart(restart: bool) -> io::Result<()> {
     let path = plist_path()?;
     if !path.is_file() {
         return Err(io::Error::new(
@@ -364,6 +388,12 @@ pub fn service_stop() -> io::Result<()> {
     }
     let target = format!("gui/{}/{}", getuid(), RIFT_PLIST);
     if service_is_loaded(&target)? {
+        if let Err(error) = checkpoint(restart) {
+            if restart {
+                return Err(error);
+            }
+            eprintln!("Keeping the previous recovery snapshot on stop: {error}");
+        }
         bootout(&target)?;
     }
     launchctl(&["disable", &target])
