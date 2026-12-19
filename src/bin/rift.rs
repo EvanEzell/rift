@@ -216,25 +216,31 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
 
     let (broadcast_tx, broadcast_rx) = rift_wm::actor::channel();
 
-    let mut layout = if opt.restore {
-        let path = restore_file();
-        match LayoutEngine::load_for_startup_restore(path.clone()) {
-            Ok(layout) => layout,
-            Err(error) => {
-                eprintln!(
-                    "Could not restore master file at {}; starting with a fresh layout: {error}",
-                    path.display()
-                );
-                LayoutEngine::new(&config.virtual_workspaces, &config.settings.layout)
-            }
-        }
+    let recovery = config.settings.recovery;
+    let automatic = !opt.restore && !opt.one && recovery.enabled && recovery.restore_on_startup;
+    let recovered = automatic.then(|| LayoutEngine::recover_for_startup(
+        rift_wm::common::config::recovery_file(),
+        &config.virtual_workspaces,
+        &config.settings.layout,
+    )).flatten();
+    let layout = if let Some(layout) = recovered {
+        layout
     } else {
-        LayoutEngine::new(&config.virtual_workspaces, &config.settings.layout)
+        let mut layout = if opt.restore {
+            let path = restore_file();
+            LayoutEngine::load_for_startup_restore(path.clone()).unwrap_or_else(|error| {
+                eprintln!("Could not restore master file at {}; starting fresh: {error}", path.display());
+                LayoutEngine::new(&config.virtual_workspaces, &config.settings.layout)
+            })
+        } else {
+            LayoutEngine::new(&config.virtual_workspaces, &config.settings.layout)
+        };
+        if let Err(error) = layout.finish_loading(&config.virtual_workspaces, &config.settings.layout) {
+            eprintln!("Could not apply workspace settings to restored layout: {error}");
+            process::exit(1);
+        }
+        layout
     };
-    if let Err(error) = layout.finish_loading(&config.virtual_workspaces, &config.settings.layout) {
-        eprintln!("Could not apply workspace settings to restored layout: {error}");
-        process::exit(1);
-    }
     let (input_tx, input_rx) = rift_wm::actor::channel();
     let (menu_tx, menu_rx) = rift_wm::actor::channel();
     let (stack_line_tx, stack_line_rx) = rift_wm::actor::channel();

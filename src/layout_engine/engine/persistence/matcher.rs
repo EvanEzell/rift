@@ -125,6 +125,9 @@ impl LayoutEngine {
             self.floating_positions.remove_workspace_window(previous, live);
         }
         self.transfer_persistent_window_identity(old, live);
+        if self.persistence.startup_focus == Some((saved.workspace, Some(old))) {
+            self.persistence.startup_focus = Some((saved.workspace, Some(live)));
+        }
         if let Some(frame) = saved.frame {
             self.workspaces[saved.workspace]
                 .layout_system
@@ -142,6 +145,9 @@ impl LayoutEngine {
     }
 
     pub(super) fn discard_saved_window(&mut self, window: WindowId, saved: SavedWindow) {
+        if self.persistence.startup_focus == Some((saved.workspace, Some(window))) {
+            self.persistence.startup_focus = None;
+        }
         let workspace = &mut self.workspaces[saved.workspace];
         if saved.frame.is_none() {
             workspace.layout_system.update(WindowChange::Remove(window));

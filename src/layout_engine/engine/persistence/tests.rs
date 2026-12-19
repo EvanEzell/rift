@@ -483,6 +483,53 @@ fn checkpoint_keeps_unavailable_tile_dormant_until_readmission() {
 }
 
 #[test]
+fn recovery_waits_for_topology_and_matches_focus_by_identity() {
+    let settings = VirtualWorkspaceSettings::default();
+    let old = SpaceId::new(901);
+    let new = SpaceId::new(902);
+    let (mut engine, mut store) = fresh(&settings, &[(old, "display")]);
+    let workspace = ws(&engine, old, 0);
+    let saved = win(9, 1);
+    open(&mut engine, &mut store, workspace, saved);
+    engine.commit_workspace_focus(&mut store, old, Some(saved));
+    let snapshot = engine.capture_layout(&store, Some(old)).unwrap();
+    let (mut engine, mut store) = boot(&settings, &snapshot);
+    engine.remember_startup_focus(Some(old));
+    assert!(engine.waiting_for_recovery(|_| true));
+    assert!(engine.capture_layout(&store, Some(new)).is_err());
+    assert!(engine.take_startup_focus().is_none());
+    resolve(&mut engine, &mut store, &[(new, "display")], &[("display", &[new])]);
+    assert!(engine.waiting_for_recovery(|s| s == new));
+    assert!(engine.take_startup_focus().is_none());
+    let live = win(9, 2);
+    store.insert_window(live, live_state(live));
+    assert!(observe(&mut engine, &mut store, new, live, &evidence(saved)));
+    assert!(!engine.waiting_for_recovery(|_| true));
+    assert_eq!(engine.take_startup_focus(), Some((new, Some(live))));
+    assert!(engine.take_startup_focus().is_none());
+}
+
+#[test]
+fn recovery_uses_a_valid_previous_snapshot_or_starts_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recovery.ron");
+    let settings = VirtualWorkspaceSettings::default();
+    let space = SpaceId::new(902);
+    let (engine, store) = fresh(&settings, &[(space, "display")]);
+    let load = || LayoutEngine::recover_for_startup(path.clone(), &settings, &LayoutSettings::default());
+    assert!(load().is_none());
+    fs::write(&path, "broken").unwrap();
+    let previous = path.with_extension("previous.ron");
+    engine.save_current_layout(previous.clone(), &store, Some(space)).unwrap();
+    let mut loaded = load().expect("fallback is valid");
+    assert!(loaded.has_startup_focus());
+    loaded.cancel_startup_focus();
+    assert!(!loaded.has_startup_focus());
+    fs::write(previous, "also broken").unwrap();
+    assert!(load().is_none());
+}
+
+#[test]
 fn startup_slots_stay_dormant_until_matched_and_admitted() {
     let settings = VirtualWorkspaceSettings::default();
     let space = SpaceId::new(900);

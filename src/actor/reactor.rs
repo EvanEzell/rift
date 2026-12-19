@@ -486,6 +486,7 @@ impl Reactor {
             Some((tx, store)) => (Some(tx), store),
             None => (None, WindowTxStore::new()),
         };
+        let restoring_focus = layout_engine.has_startup_focus();
         let reactor = Reactor {
             config: config.clone(),
             one_space,
@@ -540,7 +541,7 @@ impl Reactor {
             },
             stale_cleanup_state: StaleCleanupState::Enabled,
             refocus_state: RefocusState::None,
-            suppress_auto_workspace_switch_until_input: false,
+            suppress_auto_workspace_switch_until_input: restoring_focus,
             pending_space_change: None,
             spaces_tx: None,
             topology_guard: Default::default(),
@@ -1181,7 +1182,7 @@ impl Reactor {
                 return;
             }
             Event::MouseMoved(wsid) => {
-                self.suppress_auto_workspace_switch_until_input = false;
+                self.note_user_input();
                 if let Some(window) = self.windows.tracked_window_id(wsid)
                     && (self.main_window() == Some(window)
                         || crate::sys::app::is_own_window_focused(window))
@@ -1205,6 +1206,7 @@ impl Reactor {
                 Event::MouseMoved(wsid)
             }
             Event::MouseMovedToEmptyDisplay(point) => {
+                self.layout_manager.layout_engine.cancel_startup_focus();
                 let previous = self.default_query_space();
                 if self.activate_empty_display_at_point(point) {
                     self.publish_pointer_display_change(previous);
@@ -1362,12 +1364,12 @@ impl Reactor {
         // not commit camera presentations or trigger layout/focus side effects.
         if matches!(event, Event::FocusInput) {
             self.focus_input();
-            self.suppress_auto_workspace_switch_until_input = false;
+            self.note_user_input();
             return;
         }
         self.expire_focus(Instant::now());
         if matches!(event, Event::KeyboardInput) {
-            self.suppress_auto_workspace_switch_until_input = false;
+            self.note_user_input();
             self.record.on_event(&event);
             return;
         }
@@ -1496,7 +1498,7 @@ impl Reactor {
             event,
             Event::MouseUp(_) | Event::MouseMoved(_) | Event::Command(_)
         ) {
-            self.suppress_auto_workspace_switch_until_input = false;
+            self.note_user_input();
         }
 
         match event {
@@ -2788,7 +2790,7 @@ impl Reactor {
         let event = Event::MouseUp(button);
         self.log_event(&event);
         self.record.on_event(&event);
-        self.suppress_auto_workspace_switch_until_input = false;
+        self.note_user_input();
         self.reconcile_mouse_up(changes, button);
     }
 
@@ -2960,6 +2962,7 @@ impl Reactor {
         }
 
         self.retire_presentations();
+        self.resume_startup_focus(&mut changes);
         self.resolve_fallback_focus(&mut changes);
         if changes.focus.is_none()
             && self.focus.pending().is_none()

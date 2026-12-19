@@ -71,8 +71,44 @@ impl Reactor {
         self.recovery.deadline = Some(first.max(now + Duration::from_millis(settings.autosave_delay_ms)));
     }
 
+    pub(super) fn note_user_input(&mut self) {
+        self.suppress_auto_workspace_switch_until_input = false;
+        self.layout_manager.layout_engine.cancel_startup_focus();
+    }
+
+    pub(super) fn resume_startup_focus(&mut self, changes: &mut super::Changes) {
+        if !self.layout_manager.layout_engine.has_startup_focus()
+            || self.refreshes_blocked() || self.is_mission_control_active()
+            || !self.space_state.membership_complete || self.apps.is_empty()
+        {
+            return;
+        }
+        let Some((space, window)) = self.layout_manager.layout_engine.take_startup_focus() else {
+            return;
+        };
+        if !self.is_space_active(space) {
+            return;
+        }
+        if let Some(window) = window {
+            if self.layout_focus_space(window) != Some(space) {
+                return;
+            }
+            self.activate_display_context(changes, space);
+            self.layout_manager.layout_engine.commit_workspace_focus(
+                &mut self.windows, space, Some(window),
+            );
+            self.stage_layout_focus(changes, Vec::new(), window, super::Quiet::Yes);
+        } else if self.layout_manager.layout_engine.workspaces()
+            .windows_in_active_workspace(&self.windows, space).is_empty()
+        {
+            self.activate_display_context(changes, space);
+            changes.desktop_focus = Some(space);
+        }
+    }
+
     fn recovery_ready(&self) -> bool {
         self.startup_ready.is_none()
+            && !self.layout_manager.layout_engine.waiting_for_recovery(|space| self.is_space_active(space))
             && !self.active_spaces.is_empty()
             && !self.apps.is_empty()
             && !self.refreshes_blocked()

@@ -125,6 +125,9 @@ struct SavedWindow {
 #[derive(Debug, Default)]
 pub(super) struct PersistenceState {
     pending: HashMap<WindowId, SavedWindow>,
+    /// Logical destination and last selection from an automatic restart. The
+    /// workspace survives SpaceId remapping; the window is remapped on adoption.
+    startup_focus: Option<(VirtualWorkspaceId, Option<WindowId>)>,
     /// True until a startup restore has seen a complete display topology.
     awaiting_topology: bool,
     /// Application discoveries finished before that, in `discard_unmatched_candidates_for_app`'s
@@ -136,6 +139,32 @@ pub(super) struct PersistenceState {
 }
 
 impl LayoutEngine {
+    /// Automatic recovery must not overwrite a good file before its windows
+    /// have been reconciled. Dormant slots on absent displays are preserved by
+    /// snapshot_string and need not block saving the attached displays.
+    pub(crate) fn waiting_for_recovery(&self, active: impl Fn(SpaceId) -> bool) -> bool {
+        self.persistence.awaiting_topology && !self.persistence.pending.is_empty()
+            || self.persistence.pending.values().any(|saved| {
+                self.workspaces.workspace_space(saved.workspace).is_some_and(&active)
+            })
+    }
+
+    pub(crate) fn has_startup_focus(&self) -> bool { self.persistence.startup_focus.is_some() }
+
+    pub(crate) fn cancel_startup_focus(&mut self) { self.persistence.startup_focus = None; }
+
+    pub(crate) fn take_startup_focus(&mut self) -> Option<(SpaceId, Option<WindowId>)> {
+        let (workspace, window) = self.persistence.startup_focus?;
+        if self.persistence.awaiting_topology
+            || window.is_some_and(|id| self.persistence.pending.contains_key(&id))
+        {
+            return None;
+        }
+        self.cancel_startup_focus();
+        let space = self.workspaces.workspace_space(workspace)?;
+        (self.workspaces.active_workspace(space) == Some(workspace)).then_some((space, window))
+    }
+
     pub(super) fn is_restoring(&self) -> bool {
         !self.persistence.pending.is_empty() && !self.persistence.awaiting_topology
     }

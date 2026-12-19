@@ -46,9 +46,40 @@ impl LayoutEngine {
 
     /// Load the master snapshot used for process startup and report its persisted coverage.
     pub fn load_for_startup_restore(path: PathBuf) -> anyhow::Result<Self> {
+        Self::load_snapshot(path, false)
+    }
+
+    /// Try the newest usable automatic snapshot without changing the master.
+    pub fn recover_for_startup(
+        path: PathBuf,
+        settings: &VirtualWorkspaceSettings,
+        layout: &LayoutSettings,
+    ) -> Option<Self> {
+        let backup = path.with_extension("previous.ron");
+        for candidate in [path, backup] {
+            let result = Self::load_snapshot(candidate.clone(), true).and_then(|mut engine| {
+                engine.finish_loading(settings, layout).map_err(anyhow::Error::msg)?;
+                Ok(engine)
+            });
+            match result {
+                Ok(engine) => return Some(engine),
+                Err(error) if error.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
+                Err(error) => tracing::warn!(path = %candidate.display(), %error,
+                    "Skipping unusable recovery snapshot"),
+            }
+        }
+        None
+    }
+
+    fn load_snapshot(path: PathBuf, automatic: bool) -> anyhow::Result<Self> {
         let snapshot = PersistedLayout::read(&path)?;
         let schema_version = snapshot.schema_version;
+        let active = snapshot.saved_active_space();
         let mut engine = snapshot.into_engine();
+        if automatic {
+            engine.remember_startup_focus(active);
+        }
         engine.await_topology();
         let unavailable_windows = engine.discard_unmatchable_startup_candidates(
             |window, id| {
@@ -69,6 +100,13 @@ impl LayoutEngine {
             "Loaded persisted layout for startup restore"
         );
         Ok(engine)
+    }
+
+    pub(super) fn remember_startup_focus(&mut self, active: Option<SpaceId>) {
+        self.persistence.startup_focus = active.and_then(|space| {
+            let workspace = self.workspaces.active_workspace(space)?;
+            Some((workspace, self.workspaces.last_focused_window(space, workspace)))
+        });
     }
 
     /// Hold every saved destination until `resolve_saved_spaces` has proven it.
