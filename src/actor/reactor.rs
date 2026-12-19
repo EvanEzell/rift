@@ -3098,8 +3098,7 @@ impl Reactor {
                     authority: warp_authority,
                 });
             }
-        } else if let Some(center) = focused.and_then(|wid| self.window_center_on_known_screen(wid))
-        {
+        } else if let Some(center) = focused.and_then(|wid| self.deferred_focus_center(wid)) {
             self.queue_warp(center, warp_authority);
         }
 
@@ -4774,6 +4773,18 @@ impl Reactor {
         self.window_frame_on_known_screen(wid).map(|frame| frame.mid())
     }
 
+    fn deferred_focus_center(&self, window: WindowId) -> Option<CGPoint> {
+        let Some(transfer) = self.windows.record(window)?.pending_transfer() else {
+            return self.window_center_on_known_screen(window);
+        };
+        // A transfer may not have acknowledged its AX frame write yet. Use the
+        // destination geometry committed by layout, never the old screen frame.
+        let center = transfer.requested_frame?.mid();
+        (transfer.status == crate::model::window_store::TransferStatus::Pending
+            && self.screen_for_point(center)?.space == Some(transfer.requested_space))
+            .then_some(center)
+    }
+
     pub fn warp_mouse(&mut self, point: CGPoint) { self.queue_warp(point, None); }
 
     fn queue_warp(&self, point: CGPoint, authority: Option<focus::FocusAuthority>) {
@@ -5558,22 +5569,21 @@ impl Reactor {
         quiet: Quiet,
     ) {
         changes.focus_warp = None;
-        let warp = {
-            if changes.display_warp.is_some()
-                || (self.config.settings.mouse_follows_focus
-                    && (self.workspace_switch_manager.pending_workspace_switch_origin.is_some()
-                        || self.assigned_space_for_window_id(window).is_some_and(|space| {
-                            self.layout_manager.layout_engine.active_layout_mode_at(space)
-                                == crate::common::config::LayoutMode::Scrolling
-                        })))
-            {
-                changes.focus_warp = Some(window);
-                None
-            } else if self.config.settings.mouse_follows_focus {
-                self.window_center_on_known_screen(window)
-            } else {
-                None
-            }
+        let warp = if changes.display_warp.is_some()
+            || (self.config.settings.mouse_follows_focus
+                && (self.windows.record(window).is_some_and(|r| r.pending_transfer().is_some())
+                    || self.workspace_switch_manager.pending_workspace_switch_origin.is_some()
+                    || self.assigned_space_for_window_id(window).is_some_and(|space| {
+                        self.layout_manager.layout_engine.active_layout_mode_at(space)
+                            == crate::common::config::LayoutMode::Scrolling
+                    })))
+        {
+            changes.focus_warp = Some(window);
+            None
+        } else if self.config.settings.mouse_follows_focus {
+            self.window_center_on_known_screen(window)
+        } else {
+            None
         };
         self.stage_raise(changes, windows, Some((window, warp)), quiet);
     }
@@ -6246,15 +6256,20 @@ impl Reactor {
         else {
             return;
         };
-        // A refresh is weaker evidence than a creation event. Only use it to
-        // fill the empty workspace the user is currently pointing at.
+        // A single new foreground window found by inventory can arrive before
+        // hover updates the command display. When hover focus is enabled, the
+        // live pointer is enough evidence if that destination is still empty.
         if only_if_empty
-            && (self.workspace_command_space() != Some(target)
-                || !workspaces.windows_in_active_workspace(&self.windows, target).is_empty())
+            && (!workspaces.windows_in_active_workspace(&self.windows, target).is_empty()
+                || (self.workspace_command_space() != Some(target)
+                    && !self.config.settings.focus_follows_mouse))
         {
             return;
         }
         self.move_window_to_display(changes, window, source, target);
+        if self.assigned_space_for_window_id(window) == Some(target) {
+            self.activate_display_context(changes, target);
+        }
     }
 
     /// A user-initiated transfer may add a workspace to an exposed empty display.

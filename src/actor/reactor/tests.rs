@@ -13657,18 +13657,32 @@ fn commands_follow_a_window_move_node_carried_to_another_display() {
 #[test]
 fn new_window_of_running_app_follows_pointer_to_empty_display_even_if_discovered_first() {
     let _guard = DesktopFocusTestGuard::new(true);
-    for (inventory_first, early_focus) in [(false, false), (true, false), (true, true)] {
+    for (inventory_first, early_focus, fast_crossing) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+        (true, true, true),
+    ] {
         let mut settings = shared_settings();
         settings.auto_assign_windows = false;
         let (_apps, mut reactor, source, target) = two_displays(settings);
+        reactor.config.settings.mouse_follows_focus = true;
+        reactor.config.settings.focus_follows_mouse = true;
         let original = WindowId::new(1, 1);
         let incoming = WindowId::new(1, 2);
         let wsid = WindowServerId::new(10_002);
         let destination =
             reactor.layout_manager.layout_engine.workspaces().active_workspace(target);
         assert!(destination.is_some());
-        reactor.handle_test_layout_command(LayoutCommand::MoveFocus(Direction::Right));
-        assert_eq!(reactor.raw_command_space(), Some(target));
+        if !fast_crossing {
+            reactor.handle_test_layout_command(LayoutCommand::MoveFocus(Direction::Right));
+        }
+        assert_eq!(reactor.raw_command_space(), Some(if fast_crossing { source } else { target }));
+        let (input_tx, mut input_rx) = actor::channel();
+        reactor.channels.input_tx = Some(input_tx);
+        let (focus_tx, mut focus_rx) = actor::channel();
+        reactor.focus_plans = Some(focus_tx);
         let info = make_window_info(shared_left(), Some(wsid), "New Window", None);
         window_server::set_cursor_location_override(Some(shared_right().mid()));
         window_server::set_window_spaces_override(wsid, Some(vec![source.get()]));
@@ -13697,6 +13711,20 @@ fn new_window_of_running_app_follows_pointer_to_empty_display_even_if_discovered
             destination,
             "inventory_first={inventory_first}"
         );
+        assert_eq!(reactor.raw_command_space(), Some(target));
+        assert_eq!(reactor.layout_manager.layout_engine.focused_window(), Some(incoming));
+        let plan = next_raise(&mut focus_rx);
+        assert_eq!(plan.focus_window.map(|(window, _)| window), Some(incoming));
+        let warps: Vec<_> = std::iter::from_fn(|| input_rx.try_recv().ok())
+            .filter_map(|(_, request)| match request {
+                input::Request::Warp(point, _) => Some(point),
+                _ => None,
+            })
+            .collect();
+        let frame = reactor.windows.record(incoming).unwrap().pending_transfer().unwrap()
+            .requested_frame.unwrap();
+        assert_eq!(warps, vec![frame.mid()], "inventory_first={inventory_first}");
+        assert_eq!(reactor.screen_for_point(frame.mid()).unwrap().space, Some(target));
     }
 }
 
