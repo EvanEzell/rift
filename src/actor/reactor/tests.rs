@@ -6962,6 +6962,42 @@ fn workspace_query_uses_authoritative_assignment_after_move() {
 }
 
 #[test]
+fn native_minimize_binding_targets_only_the_focused_window_and_waits_for_confirmation() {
+    let (mut apps, mut reactor) = test_context();
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 800.));
+    reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
+    let target = WindowId::new(1, 1);
+    let other = WindowId::new(1, 2);
+    make_active_app(&mut apps, &mut reactor, 1, make_windows(2), Some(target));
+    reactor.handle_event(Event::WindowServerFocusChanged(target, space, None));
+    let workspace = reactor.windows.workspace_for_window(target).unwrap();
+    apps.requests();
+
+    let binding: crate::actor::wm_controller::WmCommand =
+        toml::from_str::<std::collections::HashMap<String, _>>("key = \"minimize_window\"")
+            .unwrap()
+            .remove("key")
+            .unwrap();
+    let crate::actor::wm_controller::WmCommand::ReactorCommand(command) = binding else {
+        panic!("minimize must be a native reactor command");
+    };
+    reactor.handle_event(Event::Command(command));
+    let requests = apps.requests();
+    assert!(matches!(requests.as_slice(), [Request::MinimizeWindow(wid)] if *wid == target));
+    assert!(!reactor.windows.window(target).unwrap().info.is_minimized);
+
+    for event in apps.simulate_events_for_requests(requests) {
+        reactor.handle_event(event);
+    }
+    assert!(reactor.windows.window(target).unwrap().info.is_minimized);
+    assert!(!reactor.windows.window(other).unwrap().info.is_minimized);
+    assert_eq!(reactor.windows.workspace_for_window(target), Some(workspace));
+    assert!(!has_window_in_layout(&mut reactor, space, screen, target));
+    assert!(has_window_in_layout(&mut reactor, space, screen, other));
+}
+
+#[test]
 fn switch_back_when_empty_follows_workspace_history_only_after_a_final_close() {
     for (case, expected) in [
         ("AX close", 0),

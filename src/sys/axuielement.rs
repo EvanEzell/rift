@@ -277,6 +277,8 @@ impl AXUIElement {
 
     pub fn minimized(&self) -> Result<bool> { self.bool_attribute("AXMinimized") }
 
+    pub(crate) fn minimize(&self) -> Result<()> { self.set_bool_attribute("AXMinimized", true) }
+
     pub fn fullscreen(&self) -> Result<bool> { self.bool_attribute("AXFullScreen") }
 
     pub fn title(&self) -> Result<String> {

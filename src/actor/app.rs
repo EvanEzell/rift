@@ -614,6 +614,7 @@ pub enum Request {
     /// focused/main window and the quiet marker before notifying the reactor.
     ApplicationGloballyActivated(pid_t),
     CloseWindow(Option<WindowServerId>),
+    MinimizeWindow(WindowId),
 
     SetWindowFrames(
         Vec<(WindowId, CGRect)>,
@@ -1590,6 +1591,12 @@ impl State {
                 }
                 if !event::post_command_w(self.pid) {
                     warn!(pid = self.pid, ?window_server_id, "Failed to post Command-W");
+                }
+            }
+            Request::MinimizeWindow(wid) => {
+                // Only the native notification updates the layout, after macOS accepts.
+                if let Err(error) = self.window(wid).and_then(|window| window.elem.minimize()) {
+                    warn!(?wid, %error, "Failed to minimize window");
                 }
             }
             Request::RefreshWindowInventory(token) => {

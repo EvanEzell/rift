@@ -237,6 +237,8 @@ enum WindowCommands {
         #[arg(long)]
         amount: f64,
     },
+    /// Minimize the focused window to the Dock
+    Minimize,
     /// Close a window as if Command-W was pressed
     Close {
         /// Optional window server ID; defaults to the focused window
@@ -864,6 +866,9 @@ fn map_window_command(cmd: WindowCommands) -> Result<CliCommand, String> {
         )),
         WindowCommands::ResizeBy { amount } => Ok(CliCommand::Reactor(reactor::Command::Layout(
             LayoutCommand::ResizeWindowBy { amount },
+        ))),
+        WindowCommands::Minimize => Ok(CliCommand::Reactor(reactor::Command::Reactor(
+            reactor::ReactorCommand::MinimizeWindow,
         ))),
         WindowCommands::Close { window_id } => {
             let window_server_id = window_id.as_deref().map(parse_window_server_id).transpose()?;

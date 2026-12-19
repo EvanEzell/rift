@@ -259,6 +259,8 @@ pub enum ReactorCommand {
         #[serde(default)]
         wrap_around: bool,
     },
+    #[command(group = 1, label = "Minimize focused window", order = 57)]
+    MinimizeWindow,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

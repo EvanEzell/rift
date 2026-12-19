@@ -2568,6 +2568,13 @@ impl Reactor {
                 }
                 return Ok(());
             }
+            Event::Command(Command::Reactor(ReactorCommand::MinimizeWindow)) => {
+                if let Some(window) = self.main_window() {
+                    self.focus_input();
+                    self.send_app_request(window.pid, Request::MinimizeWindow(window));
+                }
+                return Ok(());
+            }
             Event::Command(Command::Reactor(ReactorCommand::CycleWorkspaceWindows {
                 backwards,
             })) => {

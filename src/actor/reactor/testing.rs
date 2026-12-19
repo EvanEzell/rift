@@ -735,6 +735,7 @@ impl Apps {
                     events.push(Event::StackFinished(authority.generation));
                 }
                 Request::Focus(..) | Request::Stack(..) => {}
+                Request::MinimizeWindow(wid) => events.push(Event::WindowMinimized(wid)),
                 Request::CloseWindow(..) => todo!(),
             }
         }
