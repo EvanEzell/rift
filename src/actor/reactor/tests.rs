@@ -1456,6 +1456,90 @@ fn move_focus_toward_empty_display_activates_it_without_refocusing_current_windo
 }
 
 #[test]
+fn horizontal_focus_enters_the_near_edge_and_skips_empty_workspaces() {
+    let (mut apps, mut reactor) = test_context_with_workspace_count(3);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1200., 800.));
+    let space = SpaceId::new(1);
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(4));
+    let [a, b, c, d] = [1, 2, 3, 4].map(|i| WindowId::new(1, i));
+    for index in [3, 4] {
+        reactor.handle_test_layout_command(LayoutCommand::MoveWindowToWorkspace {
+            workspace: WorkspaceSelector::Index(2),
+            follow: false,
+            window_id: Some(index),
+        });
+    }
+    apps.simulate_until_quiet(&mut reactor);
+    let first = reactor.test_workspace(space, 0);
+    let last = reactor.test_workspace(space, 2);
+    let focus = |reactor: &mut Reactor, direction| {
+        reactor.handle_test_layout_command(LayoutCommand::MoveFocus(direction));
+        reactor.layout_manager.layout_engine.focused_window()
+    };
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, b));
+    assert_eq!(focus(&mut reactor, Direction::Right), Some(b), "disabled by default");
+    let mut config = reactor.config.clone();
+    config.virtual_workspaces.default_workspace_count = 3;
+    config.virtual_workspaces.enabled = true;
+    config.settings.layout.focus_across_workspaces = true;
+    config.settings.mouse_follows_focus = true;
+    reactor.handle_event(Event::ConfigUpdated(Box::new(config)));
+    reactor.layout_manager.layout_engine.workspaces_mut()
+        .set_last_focused_window(space, last, Some(d));
+    assert_eq!(focus(&mut reactor, Direction::Left), Some(a));
+    assert_eq!(focus(&mut reactor, Direction::Right), Some(b));
+    let (tx, mut rx) = actor::channel();
+    reactor.channels.input_tx = Some(tx);
+    assert_eq!(focus(&mut reactor, Direction::Right), Some(c));
+    assert_eq!(reactor.layout_manager.layout_engine.workspaces().active_workspace(space), Some(last));
+    let center = laid_out_frame(&mut reactor, space, screen, c).unwrap().mid();
+    let warps: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|(_, req)| match req { input::Request::Warp(p, _) => Some(p), _ => None })
+        .collect();
+    assert_eq!(warps, vec![center]);
+    assert_eq!(focus(&mut reactor, Direction::Right), Some(d));
+    assert_eq!(focus(&mut reactor, Direction::Left), Some(c));
+    reactor.layout_manager.layout_engine.workspaces_mut()
+        .set_last_focused_window(space, first, Some(a));
+    assert_eq!(focus(&mut reactor, Direction::Left), Some(b));
+    assert_eq!(reactor.layout_manager.layout_engine.workspaces().active_workspace(space), Some(first));
+    assert_eq!(reactor.windows.workspace_for_window(b), Some(first));
+    assert_eq!(reactor.windows.workspace_for_window(c), Some(last));
+    assert_eq!(focus(&mut reactor, Direction::Up), Some(b));
+    assert_eq!(focus(&mut reactor, Direction::Left), Some(a));
+    assert_eq!(focus(&mut reactor, Direction::Left), Some(d), "wrap to last nonempty");
+    assert_eq!(focus(&mut reactor, Direction::Right), Some(a), "wrap to first nonempty");
+    let mut config = reactor.config.clone();
+    config.virtual_workspaces.prevent_wrapping = true;
+    reactor.handle_event(Event::ConfigUpdated(Box::new(config)));
+    assert_eq!(focus(&mut reactor, Direction::Left), Some(a), "respect prevent_wrapping");
+}
+
+#[test]
+fn horizontal_focus_keeps_display_navigation_when_another_screen_is_empty() {
+    let _guard = DesktopFocusTestGuard::new(true);
+    let (mut apps, mut reactor, left, right) = two_displays(shared_settings());
+    reactor.config.settings.layout.focus_across_workspaces = true;
+    reactor.config.virtual_workspaces.enabled = true;
+    let first = reactor.test_workspace(left, 0);
+    let next = reactor.test_workspace(left, 1);
+    let window = WindowId::new(1, 1);
+    let other = WindowId::new(2, 1);
+    apps.make_app_and_settle(&mut reactor, 2, make_windows(1));
+    assert!(reactor.assign_test_window_to_workspace(left, other, next));
+    reactor.handle_test_layout_event(LayoutEvent::WindowAdded(left, other));
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(left, window));
+    assert!(reactor.windows.workspace_has_active_window(next));
+    // Even at the *outer* edge, do not fall through to workspace navigation.
+    reactor.handle_test_layout_command(LayoutCommand::MoveFocus(Direction::Left));
+    assert_eq!(reactor.raw_command_space(), Some(left));
+    assert_eq!(reactor.layout_manager.layout_engine.workspaces().active_workspace(left), Some(first));
+    reactor.handle_test_layout_command(LayoutCommand::MoveFocus(Direction::Right));
+    assert_eq!(reactor.raw_command_space(), Some(right));
+    assert_eq!(reactor.layout_manager.layout_engine.workspaces().active_workspace(left), Some(first));
+}
+
+#[test]
 fn directional_focus_wraps_across_displays_only_when_enabled() {
     let _guard = DesktopFocusTestGuard::new(true);
     for vertical in [false, true] {

@@ -35,6 +35,21 @@ impl Reactor {
             &multiple
         };
         let is_move_node = matches!(cmd, LayoutCommand::MoveNode(_));
+        // Count physical displays, not active spaces: an empty or temporarily
+        // unavailable second screen must not change directional navigation.
+        let workspace_edge = match cmd {
+            LayoutCommand::MoveFocus(direction @ (Direction::Left | Direction::Right))
+                if self.config.settings.layout.focus_across_workspaces
+                    && self.config.virtual_workspaces.enabled
+                    && self.space_state.screens.len() == 1
+                    && !self.is_in_drag() =>
+            {
+                self.layout_manager.layout_engine.focused_window()
+                    .zip(command_space)
+                    .map(|(window, space)| (window, space, direction))
+            }
+            _ => None,
+        };
         let is_resize = matches!(
             cmd,
             LayoutCommand::ResizeWindowGrow(_)
@@ -65,14 +80,14 @@ impl Reactor {
         info!(?cmd);
         let moves_workspace_membership = matches!(cmd, LayoutCommand::MoveWindowToWorkspace { .. });
         let is_selection_command = matches!(cmd, LayoutCommand::Ascend | LayoutCommand::Descend);
-        let is_focus_command = matches!(
+        let mut is_focus_command = matches!(
             cmd,
             LayoutCommand::NextWindow
                 | LayoutCommand::PrevWindow
                 | LayoutCommand::MoveFocus(_)
                 | LayoutCommand::ToggleFocusFloating
         );
-        let (is_virtual_workspace_command, is_workspace_switch, requires_workspace_space) =
+        let (is_virtual_workspace_command, mut is_workspace_switch, requires_workspace_space) =
             match cmd {
                 LayoutCommand::NextWorkspace(_)
                 | LayoutCommand::PrevWorkspace(_)
@@ -107,7 +122,7 @@ impl Reactor {
             self.workspace_switch_manager.mark_workspace_switch_inactive();
         }
 
-        let response = if is_virtual_workspace_command {
+        let mut response = if is_virtual_workspace_command {
             command_space
                 .map(|space| {
                     self.layout_manager.layout_engine.handle_virtual_workspace_command(
@@ -133,6 +148,18 @@ impl Reactor {
                 cmd,
             )
         };
+
+        // The layout engine returns the current tile when there is no neighbor.
+        // Replace that fallback before it can re-center the pointer on the old tile.
+        if let Some((window, space, direction)) = workspace_edge
+            && response.focus_window == Some(window)
+            && self.layout_focus_space(window) == Some(space)
+            && let Some(next) = self.focus_adjacent_workspace(space, direction)
+        {
+            response = next;
+            is_workspace_switch = true;
+            is_focus_command = false;
+        }
 
         if let Some(space) = response.focus_empty_space {
             self.focus_empty_display(changes, space);
@@ -254,6 +281,36 @@ impl Reactor {
             self.follow_focused_window_to_its_display(changes, command_space);
         }
         transitioned
+    }
+
+    fn focus_adjacent_workspace(
+        &mut self,
+        space: SpaceId,
+        direction: Direction,
+    ) -> Option<layout::EventResponse> {
+        let workspaces = self.layout_manager.layout_engine.workspaces();
+        let current = workspaces.active_workspace(space)?;
+        let target = workspaces.step_workspace(
+            &self.windows,
+            crate::model::virtual_workspace::WorkspaceContext { space, visible: &[space] },
+            current,
+            Some(true),
+            direction,
+        )?;
+        if target == current || workspaces.workspace_space(target) != Some(space) {
+            return None;
+        }
+        // Use the layout tree, not the parked frames of the hidden windows.
+        let edge = workspaces.active_layout(space, target).and_then(|layout| {
+            workspaces[target].layout_system.window_in_direction(layout, direction)
+        });
+        self.store_current_floating_positions(space);
+        Some(self.layout_manager.layout_engine.activate_workspace(
+            &mut self.windows,
+            space,
+            target,
+            edge,
+        ))
     }
 
     pub(in crate::actor::reactor) fn apply_config(

@@ -112,6 +112,10 @@ exit_fullscreen_on_move_focus = false
 # At the edge of the display arrangement, wrap directional focus to the opposite side.
 wrap_focus_across_displays = false
 
+# On one display only, move left/right across nonempty workspaces at tile edges.
+# Respects prevent_wrapping. With multiple displays, keep normal display navigation.
+focus_across_workspaces = false
+
 # these settings only apply when layout mode == "traditional"
 [settings.layout.traditional]
 # Use Sway-style node normalization when adding windows. This gives a new node the

@@ -1525,6 +1525,10 @@ pub struct LayoutSettings {
     #[serde(default)]
     #[setting(label = "Wrap directional focus across displays")]
     pub wrap_focus_across_displays: bool,
+    /// On one display, continue horizontal focus across nonempty workspaces at tile edges.
+    #[serde(default)]
+    #[setting(label = "Move across workspaces on a single display")]
+    pub focus_across_workspaces: bool,
     /// Traditional layout configuration
     #[serde(default)]
     #[setting(ignore)]
